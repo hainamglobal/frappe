@@ -9,9 +9,11 @@ from werkzeug.test import TestResponse
 
 import frappe
 from frappe.integrations.oauth2 import encode_params
+from frappe.oauth import OAuthWebRequestValidator
 from frappe.test_runner import make_test_records
 from frappe.tests.test_api import get_test_client, make_request, suppress_stdout
 from frappe.tests.utils import FrappeTestCase
+from frappe.utils.oauth import build_oauth_url
 
 if TYPE_CHECKING:
 	from frappe.integrations.doctype.social_login_key.social_login_key import SocialLoginKey
@@ -64,7 +66,7 @@ class TestOAuth20(FrappeRequestTestCase):
 		cls.redirect_uri = "http://localhost"
 
 		# Set Frappe server URL reqired for id_token generation
-		frappe_login_key: "SocialLoginKey" = frappe.new_doc("Social Login Key")
+		frappe_login_key: SocialLoginKey = frappe.new_doc("Social Login Key")
 		frappe_login_key.get_social_login_provider("Frappe", initialize=True)
 		frappe_login_key.base_url = frappe.utils.get_url()
 		frappe_login_key.enable_social_login = 0
@@ -98,9 +100,92 @@ class TestOAuth20(FrappeRequestTestCase):
 		self.oauth_client.delete(force=True)
 		frappe.db.rollback()
 
+	def _make_bearer_token(self):
+		access_token = frappe.generate_hash()
+		token = frappe.get_doc(
+			doctype="OAuth Bearer Token",
+			access_token=access_token,
+			client=self.client_id,
+			expires_in=3600,
+			scopes=self.scope,
+			status="Active",
+			user="test@example.com",
+		).insert(ignore_permissions=True)
+		return access_token, token
+
+	def test_bearer_token_rejects_disabled_owner(self):
+		access_token, _token = self._make_bearer_token()
+		frappe.db.set_value("User", "test@example.com", "enabled", 0)
+		request = frappe._dict()
+
+		self.assertFalse(OAuthWebRequestValidator().validate_bearer_token(access_token, ["openid"], request))
+		self.assertNotIn("user", request)
+
+	def test_bearer_token_rejects_missing_owner(self):
+		access_token, token = self._make_bearer_token()
+		frappe.db.set_value("OAuth Bearer Token", token.name, "user", "missing@example.com")
+		request = frappe._dict()
+
+		self.assertFalse(OAuthWebRequestValidator().validate_bearer_token(access_token, ["openid"], request))
+		self.assertNotIn("user", request)
+
+	def test_openid_profile_post_body_token(self):
+		access_token, _token = self._make_bearer_token()
+		# The HTTP request runs in another thread and only sees committed fixtures.
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+
+		openid_response = self.post(
+			"/api/method/frappe.integrations.oauth2.openid_profile",
+			headers=self.form_header,
+			data={"access_token": access_token},
+		)
+
+		self.assertEqual(openid_response.status_code, 200)
+		self.assertEqual(openid_response.json.get("email"), "test@example.com")
+
 	def test_invalid_login(self):
 		with suppress_stdout():
 			self.assertFalse(check_valid_openid_response(client=self))
+
+	def test_authorize_post_preserves_parameters_through_login(self):
+		params = {
+			"client_id": self.client_id,
+			"scope": self.scope,
+			"response_type": "code",
+			"redirect_uri": self.redirect_uri,
+			"state": "opaque +/%?&= state",
+		}
+
+		response = self.post(
+			"/api/method/frappe.integrations.oauth2.authorize",
+			params,
+			headers=self.form_header,
+		)
+		login_query = parse_qs(urlparse(response.location).query)
+		redirect_query = parse_qs(urlparse(login_query["redirect-to"][0]).query)
+
+		self.assertEqual(redirect_query, {key: [value] for key, value in params.items()})
+
+	def test_authorize_post_rejects_unsupported_content_types(self):
+		params = {
+			"client_id": self.client_id,
+			"scope": self.scope,
+			"response_type": "code",
+			"redirect_uri": self.redirect_uri,
+		}
+
+		for content_type, data in (
+			("application/json", frappe.as_json(params)),
+			("text/plain", encode_params(params)),
+		):
+			with self.subTest(content_type=content_type):
+				response = self.post(
+					"/api/method/frappe.integrations.oauth2.authorize",
+					data,
+					headers={"content-type": content_type},
+				)
+
+				self.assertEqual(response.status_code, 415)
 
 	def test_login_using_authorization_code(self):
 		update_client_for_auth_code_grant(self.client_id)
@@ -194,6 +279,41 @@ class TestOAuth20(FrappeRequestTestCase):
 		decoded_token = self.decode_id_token(bearer_token.get("id_token"))
 		self.assertEqual(decoded_token["email"], "test@example.com")
 
+	def test_confidential_client_rejects_unsolicited_pkce_verifier(self):
+		update_client_for_auth_code_grant(self.client_id)
+		self.TEST_CLIENT.set_cookie(key="sid", value=self.sid)
+
+		for verifier in ("420", ""):
+			with self.subTest(code_verifier=verifier):
+				resp = self.get(
+					"/api/method/frappe.integrations.oauth2.authorize",
+					{
+						"client_id": self.client_id,
+						"scope": self.scope,
+						"response_type": "code",
+						"redirect_uri": self.redirect_uri,
+					},
+					follow_redirects=True,
+				)
+				query = parse_qs(resp.request.environ["QUERY_STRING"])
+
+				token_response = self.post(
+					"/api/method/frappe.integrations.oauth2.get_token",
+					headers=self.form_header,
+					data={
+						"grant_type": "authorization_code",
+						"code": query["code"][0],
+						"redirect_uri": self.redirect_uri,
+						"client_id": self.client_id,
+						"scope": self.scope,
+						"code_verifier": verifier,
+					},
+				)
+
+				self.assertEqual(token_response.status_code, 400)
+				self.assertEqual(token_response.json["error"], "invalid_grant")
+				self.assertIsNone(token_response.json.get("access_token"))
+
 	def test_revoke_token(self):
 		client = frappe.get_doc("OAuth Client", self.client_id)
 		client.grant_type = "Authorization Code"
@@ -247,14 +367,15 @@ class TestOAuth20(FrappeRequestTestCase):
 			check_valid_openid_response(access_token=bearer_token.get("access_token"), client=self)
 		)
 
-	def test_resource_owner_password_credentials_grant(self):
+	def test_resource_owner_password_credentials_grant_is_rejected(self):
 		client = frappe.get_doc("OAuth Client", self.client_id)
 		client.grant_type = "Authorization Code"
 		client.response_type = "Code"
 		client.save()
 		frappe.db.commit()
 
-		# Request for bearer token
+		# Resource Owner Password Credentials Grant is not supported: validate_user
+		# always rejects, so no token is issued even with valid client credentials.
 		token_response = self.post(
 			"/api/method/frappe.integrations.oauth2.get_token",
 			data={
@@ -267,13 +388,8 @@ class TestOAuth20(FrappeRequestTestCase):
 			headers=self.form_header,
 		)
 
-		# Parse bearer token json
-		bearer_token = token_response.json
-
-		# Check token for valid response
-		self.assertTrue(
-			check_valid_openid_response(access_token=bearer_token.get("access_token"), client=self)
-		)
+		self.assertEqual(token_response.status_code, 400)
+		self.assertEqual(token_response.json.get("error"), "invalid_grant")
 
 	def test_login_using_implicit_token(self):
 		oauth_client = frappe.get_doc("OAuth Client", self.client_id)
@@ -359,6 +475,28 @@ class TestOAuth20(FrappeRequestTestCase):
 		self.assertEqual(payload["email"], "test@example.com")
 
 		self.assertTrue(payload.get("nonce") == nonce)
+
+	def test_build_oauth_url(self):
+		self.assertEqual(build_oauth_url("https://example.com", "/endpoint"), "https://example.com/endpoint")
+
+		self.assertEqual(build_oauth_url("https://example.com"), "https://example.com")
+
+		self.assertEqual(build_oauth_url("https://example.com", None), "https://example.com")
+
+		self.assertEqual(
+			build_oauth_url("https://example.com", "//endpoint.com/test"),
+			"https://example.com//endpoint.com/test",
+		)
+
+		self.assertEqual(
+			build_oauth_url("https://example.com", "http://endpoint.com/test"), "http://endpoint.com/test"
+		)
+
+		self.assertEqual(
+			build_oauth_url("https://example.com", "https://endpoint.com"), "https://endpoint.com"
+		)
+
+		self.assertEqual(build_oauth_url("https://example.com", ""), "https://example.com")
 
 	def decode_id_token(self, id_token):
 		import jwt

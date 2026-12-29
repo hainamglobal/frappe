@@ -84,6 +84,8 @@ def publish_realtime(
 
 
 def flush_realtime_log():
+	if not hasattr(frappe.local, "_realtime_log"):
+		return
 	for args in frappe.local._realtime_log:
 		frappe.realtime.emit_via_redis(*args)
 
@@ -129,7 +131,7 @@ def can_subscribe_doctype(doctype: str) -> bool:
 	return True
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist()
 def has_permission(doctype: str, name: str) -> bool:
 	"""Permission helper for custom realtime app handlers."""
 	frappe.has_permission(doctype, doc=name, throw=True)
@@ -145,7 +147,7 @@ def get_user_info():
 	return {
 		"user": frappe.session.user,
 		"user_type": user_type,
-		"installed_apps": frappe.get_installed_apps(),
+		"installed_apps": frappe.get_installed_apps() if frappe.session.user != "Guest" else [],
 	}
 
 

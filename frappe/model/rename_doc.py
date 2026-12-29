@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 	from frappe.model.meta import Meta
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_document_title(
 	*,
 	doctype: str,
@@ -75,20 +75,9 @@ def update_document_title(
 				transformed_name = transformed_name.get("new")
 			transformed_name = transformed_name or updated_name
 
-			# run rename validations before queueing
-			# use savepoints to avoid partial renames / commits
-			validate_rename(
-				doctype=doctype,
-				old=current_name,
-				new=transformed_name,
-				meta=doc.meta,
-				merge=merge,
-				save_point=True,
-			)
-
 			doc.queue_action("rename", name=transformed_name, merge=merge, queue=queue, timeout=36000)
 		else:
-			doc.rename(updated_name, merge=merge)
+			doc._rename(updated_name, merge=merge)
 
 	if title_updated:
 		if action_enqueued and name_updated:
@@ -215,7 +204,7 @@ def rename_doc(
 		new_doc.add_comment("Edit", _("renamed from {0} to {1}").format(frappe.bold(old), frappe.bold(new)))
 
 	if merge:
-		frappe.delete_doc(doctype, old)
+		frappe.delete_doc(doctype, old, ignore_permissions=ignore_permissions)
 
 	new_doc.clear_cache()
 	frappe.clear_cache()
@@ -351,6 +340,9 @@ def validate_rename(
 	save_point=False,
 	old_doc: Document | None = None,
 ) -> str:
+	if meta.issingle:
+		frappe.throw(_("Single DocTypes cannot be renamed"))
+
 	# using for update so that it gets locked and someone else cannot edit it while this rename is going on!
 	if save_point:
 		_SAVE_POINT = f"validate_rename_{frappe.generate_hash(length=8)}"
@@ -506,9 +498,21 @@ def get_link_fields(doctype: str) -> list[dict]:
 			property_setter_fields = property_setter_fields.where(ps.doc_type.notin(virtual_doctypes))
 		property_setter_fields = property_setter_fields.run(as_dict=True)
 
-		frappe.flags.link_fields[doctype] = standard_fields + custom_fields + property_setter_fields
+		customized_fields = skip_dropped_doctypes(custom_fields + property_setter_fields)
+		frappe.flags.link_fields[doctype] = standard_fields + customized_fields
 
 	return frappe.flags.link_fields[doctype]
+
+
+def skip_dropped_doctypes(fields: list[dict]) -> list[dict]:
+	# An uninstalled app's doctypes and tables are dropped, but customizations on them are kept.
+	# While a DocType is renamed, its record has the new name before its table and customizations do,
+	# so a missing DocType alone doesn't mean the table is gone.
+	return [
+		field
+		for field in fields
+		if field.issingle is not None or frappe.db.table_exists(field.parent, cached=False)
+	]
 
 
 def update_options_for_fieldtype(fieldtype: str, old: str, new: str) -> None:
@@ -645,6 +649,9 @@ def update_parenttype_values(old: str, new: str):
 	child_doctypes = set(list(d["options"] for d in child_doctypes) + property_setter_child_doctypes)
 
 	for doctype in child_doctypes:
+		if frappe.get_meta(doctype).is_virtual:
+			continue
+
 		table = frappe.qb.DocType(doctype)
 		frappe.qb.update(table).set(table.parenttype, new).where(table.parenttype == old).run()
 

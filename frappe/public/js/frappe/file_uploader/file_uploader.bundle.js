@@ -3,6 +3,7 @@ import FileUploaderComponent from "./FileUploader.vue";
 import { watch } from "vue";
 
 class FileUploader {
+	static UploadOptions = [];
 	constructor({
 		wrapper,
 		method,
@@ -21,8 +22,13 @@ class FileUploader {
 		attach_doc_image,
 		frm,
 		make_attachments_public,
+		allow_web_link,
+		allow_take_photo,
+		allow_toggle_private,
+		allow_toggle_optimize,
+		allow_google_drive,
 	} = {}) {
-		frm && frm.attachments.max_reached(true);
+		frm?.attachments?.max_reached?.(true);
 
 		if (!wrapper) {
 			this.make_dialog(dialog_title);
@@ -55,6 +61,22 @@ class FileUploader {
 			disable_file_browser,
 			attach_doc_image,
 			make_attachments_public,
+			allow_web_link,
+			allow_take_photo,
+			allow_toggle_private,
+			allow_toggle_optimize,
+			allow_google_drive,
+			additional_upload_handlers: this.constructor.UploadOptions.map((k) => ({
+				...k,
+				wrappedAction: () =>
+					k.action({
+						dialog: this.dialog,
+						uploader: this.uploader,
+						doctype,
+						docname,
+						fieldname,
+					}),
+			})),
 		});
 		SetVueGlobals(app);
 		this.uploader = app.mount(this.wrapper);
@@ -77,15 +99,6 @@ class FileUploader {
 		);
 
 		watch(
-			() => this.uploader.trigger_upload,
-			(trigger_upload) => {
-				if (trigger_upload) {
-					this.upload_files();
-				}
-			}
-		);
-
-		watch(
 			() => this.uploader.close_dialog,
 			(close_dialog) => {
 				if (close_dialog) {
@@ -97,13 +110,11 @@ class FileUploader {
 		watch(
 			() => this.uploader.hide_dialog_footer,
 			(hide_dialog_footer) => {
-				if (hide_dialog_footer) {
-					this.dialog && this.dialog.footer.addClass("hide");
-					this.dialog.$wrapper.data("bs.modal")._config.backdrop = "static";
-				} else {
-					this.dialog && this.dialog.footer.removeClass("hide");
-					this.dialog.$wrapper.data("bs.modal")._config.backdrop = true;
-				}
+				if (!this.dialog) return;
+				this.dialog.footer.toggleClass("hide", hide_dialog_footer);
+				this.dialog.$wrapper.data("bs.modal")._config.backdrop = hide_dialog_footer
+					? "static"
+					: true;
 			}
 		);
 

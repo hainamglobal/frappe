@@ -2,13 +2,15 @@
 # License: MIT. See LICENSE
 
 import json
+from datetime import date
 
 import frappe
 from frappe import _
+from frappe.utils import get_datetime, getdate
 
 
 @frappe.whitelist()
-def update_event(args, field_map):
+def update_event(args: str, field_map: str):
 	"""Updates Event (called via calendar) based on passed `field_map`"""
 	args = frappe._dict(json.loads(args))
 	field_map = frappe._dict(json.loads(field_map))
@@ -29,7 +31,16 @@ def get_event_conditions(doctype, filters=None):
 
 
 @frappe.whitelist()
-def get_events(doctype, start, end, field_map, filters=None, fields=None):
+def get_events(
+	doctype: str,
+	start: str | date,
+	end: str | date,
+	field_map: str,
+	filters: str | None = None,
+	fields: str | list[str] | None = None,
+):
+	start, end = getdate(start), get_datetime(end)
+
 	field_map = frappe._dict(json.loads(field_map))
 	fields = frappe.parse_json(fields)
 
@@ -46,8 +57,8 @@ def get_events(doctype, start, end, field_map, filters=None, fields=None):
 	if field_map.color:
 		fields.append(field_map.color)
 
-	start_date = "ifnull(%s, '0001-01-01 00:00:00')" % field_map.start
-	end_date = "ifnull(%s, '2199-12-31 00:00:00')" % field_map.end
+	start_date = "ifnull({}, '0001-01-01 00:00:00')".format(field_map.start)
+	end_date = "ifnull({}, '2199-12-31 00:00:00')".format(field_map.end)
 
 	filters += [
 		[doctype, start_date, "<=", end],

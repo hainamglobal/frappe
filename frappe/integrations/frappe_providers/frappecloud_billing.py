@@ -1,3 +1,5 @@
+from typing import Any
+
 import requests
 
 import frappe
@@ -42,39 +44,50 @@ def get_headers():
 def current_site_info():
 	from frappe.utils import cint
 
+	frappe.only_for("System Manager")
+
+	cache_key = f"fc_current_site_info:{frappe.local.site}"
+	cached_data = frappe.cache().get_value(cache_key)
+	if cached_data:
+		return cached_data
+
+	def disabled():
+		return {
+			"site_name": get_site_name(),
+			"base_url": get_base_url(),
+			"setup_complete": cint(frappe.get_system_settings("setup_complete")),
+			"status": "disabled",
+		}
+
+	if not frappe.conf.get("fc_communication_secret"):
+		return disabled()
+
 	try:
-		request = requests.post(f"{get_base_url()}/api/method/press.saas.api.site.info", headers=get_headers())
-		if request.status_code == 200:
-			res = request.json().get("message")
-			if not res:
-				return None
-	
-			return {
-				**res,
-				"site_name": get_site_name(),
-				"base_url": get_base_url(),
-				"setup_complete": cint(frappe.get_system_settings("setup_complete")),
-			}
-	except Exception as e:
-		# log lại nếu muốn
-		frappe.log_error(title="current_site_info failed", message=str(e))
-		
-	return {
-		"site_name": get_site_name(),
-		"base_url": get_base_url(),
-		"setup_complete": cint(frappe.get_system_settings("setup_complete")),
-		"status": "disabled"
-	}
+		request = requests.post(
+			f"{get_base_url()}/api/method/press.saas.api.site.info", headers=get_headers(), timeout=(5, 10)
+		)
+		if request.status_code != 200:
+			return disabled()
+		res = request.json().get("message")
+		if not isinstance(res, dict) or not res:
+			return disabled()
+	except (requests.RequestException, ValueError):
+		return disabled()
+
+	site_info = {**res, **{k: v for k, v in disabled().items() if k != "status"}}
+	frappe.cache().set_value(cache_key, site_info, expires_in_sec=600)
+	return site_info
 
 
 @frappe.whitelist()
-def api(method, data=None):
+def api(method: str, data: str | dict[str, Any] | None = None):
 	if data is None:
 		data = {}
 	request = requests.post(
 		f"{get_base_url()}/api/method/press.saas.api.{method}",
 		headers=get_headers(),
 		json=data,
+		timeout=(5, 10),
 	)
 	if request.status_code == 200:
 		return request.json().get("message")
@@ -95,6 +108,7 @@ def send_verification_code():
 		f"{get_base_url()}/api/method/press.api.developer.saas.send_verification_code",
 		headers=get_headers(),
 		json={"domain": get_site_name()},
+		timeout=(5, 10),
 	)
 	if request.status_code == 200:
 		return request.json().get("message")
@@ -108,6 +122,7 @@ def verify_verification_code(verification_code: str, route: str):
 		f"{get_base_url()}/api/method/press.api.developer.saas.verify_verification_code",
 		headers=get_headers(),
 		json={"domain": get_site_name(), "verification_code": verification_code, "route": route},
+		timeout=(5, 10),
 	)
 
 	if request.status_code == 200:

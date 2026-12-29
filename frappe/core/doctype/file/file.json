@@ -67,7 +67,8 @@
    "fieldname": "is_home_folder",
    "fieldtype": "Check",
    "hidden": 1,
-   "label": "Is Home Folder"
+   "label": "Is Home Folder",
+   "search_index": 1
   },
   {
    "default": "0",
@@ -190,8 +191,8 @@
  "icon": "fa fa-file",
  "idx": 1,
  "links": [],
- "modified": "2025-08-30 10:27:16.983827",
- "modified_by": "hoa00001@gmail.com",
+ "modified": "2026-04-15 19:56:45.317786",
+ "modified_by": "Administrator",
  "module": "Core",
  "name": "File",
  "owner": "Administrator",

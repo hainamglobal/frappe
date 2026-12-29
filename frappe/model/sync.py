@@ -1,14 +1,15 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 """
-	Sync's doctype and docfields from txt files to database
-	perms will get synced only if none exist
+Sync's doctype and docfields from txt files to database
+perms will get synced only if none exist
 """
+
 import os
 
 import frappe
 from frappe.cache_manager import clear_controller_cache
-from frappe.model.base_document import get_controller
+from frappe.model.document import get_controller
 from frappe.modules.import_file import import_file_by_path
 from frappe.modules.patch_handler import _patch_mode
 from frappe.utils import update_progress_bar

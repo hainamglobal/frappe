@@ -1,4 +1,12 @@
-frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_columns) {
+frappe.ui.get_print_settings = function (
+	pdf,
+	callback,
+	letter_head,
+	pick_columns,
+	is_query_report = false,
+	title = null,
+	default_print_format = null
+) {
 	var print_settings = locals[":Print Settings"]["Print Settings"];
 
 	var company = frappe.defaults.get_default("company");
@@ -9,6 +17,16 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 	}
 
 	var columns = [
+		{
+			fieldtype: "Select",
+			fieldname: "orientation",
+			label: __("Orientation"),
+			options: [
+				{ value: "Landscape", label: __("Landscape") },
+				{ value: "Portrait", label: __("Portrait") },
+			],
+			default: "Landscape",
+		},
 		{
 			fieldtype: "Check",
 			fieldname: "with_letter_head",
@@ -22,17 +40,43 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 			options: "Letter Head",
 			default: letter_head || default_letter_head,
 		},
-		{
-			fieldtype: "Select",
-			fieldname: "orientation",
-			label: __("Orientation"),
-			options: [
-				{ value: "Landscape", label: __("Landscape") },
-				{ value: "Portrait", label: __("Portrait") },
-			],
-			default: "Landscape",
-		},
 	];
+
+	// Print format and include-filters only apply to query/script reports.
+	if (is_query_report) {
+		columns.splice(1, 0, {
+			fieldtype: "Link",
+			fieldname: "print_format",
+			label: __("Print Format"),
+			options: "Print Format",
+			default: default_print_format,
+			description: __(
+				"If no Print Format is selected, the default template for this report will be used."
+			),
+			get_query: () => ({
+				filters: {
+					print_format_for: "Report",
+					print_format_type: "JS",
+					report: frappe.query_report ? frappe.query_report.report_name : "",
+					disabled: 0,
+				},
+			}),
+			onchange: function () {
+				dialog.set_value("include_filters", this.get_value() ? 0 : 1);
+				dialog.set_value("pick_columns", 0);
+				dialog.fields_dict.columns?.select_all(true);
+			},
+		});
+	}
+
+	if (is_query_report) {
+		columns.push({
+			label: __("Include filters"),
+			fieldtype: "Check",
+			fieldname: "include_filters",
+			default: 1,
+		});
+	}
 
 	if (pick_columns) {
 		columns.push(
@@ -40,12 +84,13 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 				label: __("Pick Columns"),
 				fieldtype: "Check",
 				fieldname: "pick_columns",
+				depends_on: "eval: !doc.print_format",
 			},
 			{
 				label: __("Select Columns"),
 				fieldtype: "MultiCheck",
 				fieldname: "columns",
-				depends_on: "pick_columns",
+				depends_on: "eval: doc.pick_columns && !doc.print_format",
 				columns: 2,
 				select_all: true,
 				options: pick_columns.map((df) => ({
@@ -56,20 +101,40 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 		);
 	}
 
-	return frappe.prompt(
+	const dialog = frappe.prompt(
 		columns,
-		function (data) {
-			data = $.extend(print_settings, data);
-			if (!data.with_letter_head) {
-				data.letter_head = null;
+		function (settings) {
+			settings = $.extend(print_settings, settings);
+
+			if (!settings.with_letter_head) {
+				settings.letter_head = null;
+				settings.letter_head_name = null;
+			} else {
+				const letter_head_name =
+					settings.letter_head ||
+					settings.letter_head_name ||
+					print_settings.letter_head;
+				if (letter_head_name) {
+					settings.letter_head_name = letter_head_name;
+					settings.letter_head = frappe.boot.letter_heads[letter_head_name];
+				}
 			}
-			if (data.letter_head) {
-				data.letter_head = frappe.boot.letter_heads[print_settings.letter_head];
+
+			if (settings.print_format) {
+				settings.pick_columns = 0;
+				settings.include_filters = 0;
 			}
-			callback(data);
+
+			if (!settings.pick_columns) {
+				settings.columns = null;
+			}
+
+			callback(settings);
 		},
 		__("Print Settings")
 	);
+
+	return dialog;
 };
 
 // qz tray connection wrapper

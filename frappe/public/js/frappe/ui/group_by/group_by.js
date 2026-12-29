@@ -246,9 +246,12 @@ frappe.ui.GroupBy = class {
 		if (
 			this.group_by_doctype &&
 			this.aggregate_on_doctype &&
+			this.aggregate_on_doctype != this.doctype &&
 			this.group_by_doctype != this.aggregate_on_doctype
 		) {
-			frappe.msgprint(__("Parent-to-child or child-to-parent grouping is not allowed."));
+			frappe.msgprint(
+				__("Parent-to-child or child-to-different-child grouping is not allowed.")
+			);
 			return false;
 		}
 
@@ -340,6 +343,17 @@ frappe.ui.GroupBy = class {
 					docfield.fieldtype = "Float"; // average of ints can be a float
 				}
 				docfield.label = __("Average of {0}", [__(docfield.label, null, docfield.parent)]);
+			}
+
+			if (
+				docfield.fieldtype == "Currency" &&
+				docfield.options &&
+				!docfield.options.includes(":") &&
+				docfield.options != this.group_by_field
+			) {
+				docfield.precision = frappe.meta.get_field_precision(docfield);
+				docfield.fieldtype = "Float";
+				docfield.options = null;
 			}
 		}
 

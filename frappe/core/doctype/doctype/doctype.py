@@ -25,9 +25,8 @@ from frappe.model import (
 	no_value_fields,
 	table_fields,
 )
-from frappe.model.base_document import get_controller
 from frappe.model.docfield import supports_translation
-from frappe.model.document import Document
+from frappe.model.document import Document, get_controller
 from frappe.model.meta import Meta
 from frappe.modules import get_doc_path, make_boilerplate
 from frappe.modules.import_file import get_file_path
@@ -158,9 +157,11 @@ class DocType(Document):
 		queue_in_background: DF.Check
 		quick_entry: DF.Check
 		read_only: DF.Check
+		recipient_account_field: DF.Data | None
 		restrict_to_domain: DF.Link | None
 		route: DF.Data | None
 		row_format: DF.Literal["Dynamic", "Compressed"]
+		rows_threshold_for_grid_search: DF.Int
 		search_fields: DF.Data | None
 		sender_field: DF.Data | None
 		sender_name_field: DF.Data | None
@@ -209,12 +210,12 @@ class DocType(Document):
 			validate_permissions(self)
 
 		self.make_amendable()
-		self.make_repeatable()
 		self.validate_nestedset()
 		self.validate_child_table()
 		self.validate_website()
 		self.validate_virtual_doctype_methods()
 		self.ensure_minimum_max_attachment_limit()
+		self.patch_old_naming_expressions()
 		validate_links_table_fieldnames(self)
 
 		if not self.is_new():
@@ -275,6 +276,7 @@ class DocType(Document):
 	def set_defaults_for_single_and_table(self):
 		if self.issingle:
 			self.allow_import = 0
+			self.allow_rename = 0
 			self.is_submittable = 0
 			self.istable = 0
 
@@ -443,6 +445,18 @@ class DocType(Document):
 				alert=True,
 			)
 
+	def patch_old_naming_expressions(self):
+		if not self.autoname:
+			return
+
+		# We swapped naming_rule field old/new to discourage use of "format:"
+		if self.autoname and self.autoname.startswith("format:"):
+			self.naming_rule = "Expression (old style)"
+			frappe.msgprint(_("Warning: Usage of 'format:' is discouraged."), indicator="yellow", alert=True)
+
+		if self.naming_rule == "Expression (old style)" and not self.autoname.startswith("format:"):
+			self.naming_rule = "Expression"
+
 	def change_modified_of_parent(self):
 		"""Change the timestamp of parent DocType if the current one is a child to clear caches."""
 		if frappe.flags.in_import:
@@ -513,6 +527,8 @@ class DocType(Document):
 			print(f"\n\nThere was an issue while migrating the DocType: {self.name}\n")
 			raise e
 
+		if not self.flags.ignore_validate:
+			self.make_repeatable()
 		self.change_modified_of_parent()
 		make_module_and_roles(self)
 
@@ -593,6 +609,8 @@ class DocType(Document):
 		if not self.has_value_changed("has_web_view"):
 			return
 
+		check_doctype_files_writable()
+		self.validate_name()
 		despaced_name = self.name.replace(" ", "_")
 		scrubbed_name = frappe.scrub(self.name)
 		scrubbed_module = frappe.scrub(self.module)
@@ -655,7 +673,7 @@ class DocType(Document):
 				where doctype=%s and field='name' and value = %s""",
 				(new, new, old),
 			)
-		else:
+		elif not self.is_virtual:
 			frappe.db.rename_table(old, new)
 			frappe.db.commit()
 
@@ -671,6 +689,7 @@ class DocType(Document):
 			clear_controller_cache(self.name)
 
 	def rename_files_and_folders(self, old, new):
+		check_doctype_files_writable()
 		# move files
 		new_path = get_doc_path(self.module, "doctype", new)
 		old_path = get_doc_path(self.module, "doctype", old)
@@ -687,6 +706,8 @@ class DocType(Document):
 		frappe.msgprint(_("Renamed files and replaced code in controllers, please check!"))
 
 	def rename_inside_controller(self, new, old, new_path):
+		check_doctype_files_writable()
+		self.validate_name(new)
 		for fname in ("{}.js", "{}.py", "{}_list.js", "{}_calendar.js", "test_{}.py", "test_{}.js"):
 			fname = os.path.join(new_path, fname.format(frappe.scrub(new)))
 			if os.path.exists(fname):
@@ -831,10 +852,15 @@ class DocType(Document):
 		"""Export to standard folder `[module]/doctype/[name]/[name].json`."""
 		from frappe.modules.export_file import export_to_files
 
+		check_doctype_files_writable()
+		self.validate_name()
+
 		export_to_files(record_list=[["DocType", self.name]], create_init=True)
 
 	def make_controller_template(self):
 		"""Make boilerplate controller template."""
+		check_doctype_files_writable()
+		self.validate_name()
 		make_boilerplate("controller._py", self)
 
 		if not self.istable:
@@ -890,7 +916,7 @@ class DocType(Document):
 			if not frappe.db.exists(
 				"Custom Field", {"fieldname": "auto_repeat", "dt": self.name}
 			) and not frappe.db.exists("DocField", {"fieldname": "auto_repeat", "parent": self.name}):
-				insert_after = self.fields[len(self.fields) - 1].fieldname
+				insert_after = self.fields[-1].fieldname if self.fields else None
 				df = dict(
 					fieldname="auto_repeat",
 					label="Auto Repeat",
@@ -986,7 +1012,7 @@ class DocType(Document):
 	def get_max_idx(self):
 		"""Returns the highest `idx`"""
 		max_idx = frappe.db.sql("""select max(idx) from `tabDocField` where parent = %s""", self.name)
-		return max_idx and max_idx[0][0] or 0
+		return (max_idx and max_idx[0][0]) or 0
 
 	def validate_name(self, name=None):
 		if not name:
@@ -1037,6 +1063,16 @@ class DocType(Document):
 				indicator="yellow",
 			)
 			return True
+
+
+def check_doctype_files_writable() -> None:
+	"""DocType files are written into apps, which only a developer's site or an install does."""
+	if not (frappe.conf.developer_mode or frappe.flags.allow_doctype_export):
+		frappe.throw(
+			_("DocType files can only be written in developer mode."),
+			frappe.PermissionError,
+			title=_("Not Allowed"),
+		)
 
 
 def validate_series(dt, autoname=None, name=None):
@@ -1109,10 +1145,8 @@ def validate_autoincrement_autoname(dt: Union[DocType, "CustomizeForm"]) -> bool
 		autoname_before_save = get_autoname_before_save(dt)
 		is_autoname_autoincrement = dt.autoname == "autoincrement"
 
-		if (
-			is_autoname_autoincrement
-			and autoname_before_save != "autoincrement"
-			or (not is_autoname_autoincrement and autoname_before_save == "autoincrement")
+		if (is_autoname_autoincrement and autoname_before_save != "autoincrement") or (
+			not is_autoname_autoincrement and autoname_before_save == "autoincrement"
 		):
 			if dt.doctype == "Customize Form":
 				frappe.throw(_("Cannot change to/from autoincrement autoname in Customize Form"))
@@ -1239,7 +1273,7 @@ def validate_fields(meta: Meta):
 
 	def check_unique_fieldname(docname, fieldname):
 		duplicates = list(
-			filter(None, map(lambda df: df.fieldname == fieldname and str(df.idx) or None, fields))
+			filter(None, map(lambda df: (df.fieldname == fieldname and str(df.idx)) or None, fields))
 		)
 		if len(duplicates) > 1:
 			frappe.throw(
@@ -1624,6 +1658,46 @@ def validate_fields(meta: Meta):
 			if docfield.options and (int(docfield.options) > 10 or int(docfield.options) < 3):
 				frappe.throw(_("Options for Rating field can range from 3 to 10"))
 
+	def check_decimal_config(docfield):
+		if docfield.fieldtype not in ("Currency", "Float", "Percent"):
+			return
+
+		if docfield.length and docfield.precision:
+			if cint(docfield.precision) > cint(docfield.length):
+				frappe.throw(
+					_("Precision ({0}) for {1} cannot be greater than its length ({2}).").format(
+						docfield.precision, frappe.bold(docfield.label), docfield.length
+					)
+				)
+
+	def validate_link_filters(docfield):
+		link_filters_value = docfield.get("link_filters")
+		if not link_filters_value:
+			return
+
+		try:
+			link_filters = json.loads(link_filters_value)
+		except (TypeError, ValueError):
+			frappe.throw(
+				_("Invalid Filters for field {0}. Filters must be valid JSON.").format(
+					frappe.bold(docfield.label or docfield.fieldname)
+				)
+			)
+
+		if not isinstance(link_filters, list) or any(
+			not isinstance(filter_row, list) or len(filter_row) != 4 for filter_row in link_filters
+		):
+			frappe.throw(
+				_(
+					"Invalid Filters for field {0}. Filters must be a list of filters, where each filter is a list with four values: doctype, fieldname, operator, and value."
+				).format(frappe.bold(docfield.label or docfield.fieldname))
+			)
+
+		if docfield.fieldtype == "Attachment Gallery" and any(
+			filter_row[0] != "File" for filter_row in link_filters
+		):
+			frappe.throw(_("Attachment Gallery filters must target File."))
+
 	fields = meta.get("fields")
 	fieldname_list = [d.fieldname for d in fields]
 
@@ -1646,6 +1720,8 @@ def validate_fields(meta: Meta):
 		scrub_options_in_select(d)
 		validate_fetch_from(d)
 		validate_data_field_type(d)
+		check_decimal_config(d)
+		validate_link_filters(d)
 
 		if not frappe.flags.in_migrate:
 			check_unique_fieldname(meta.get("name"), d.fieldname)

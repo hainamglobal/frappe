@@ -1,25 +1,10 @@
-<p>
-	{{_("Xin chào")}} {{ first_name }}{% if last_name %} {{ last_name}}{% endif %},
-</p>
-{% set site_link = "<a href='" + site_url + "'>" + site_url + "</a>" %}
-<p>{{_("Cảm ơn bạn đã Đăng ký sử dụng nextGRP")}}.</p>
-<p>{{_("Một tài khoản mới đã được tạo cho bạn tại {0}").format(site_link)}}.</p>
-<p>{{_("ID đăng nhập của bạn là")}}: <b>{{ user }}</b>
-<p>{{_("Nhấp vào liên kết bên dưới để hoàn tất đăng ký và đặt lại mật khẩu")}}.</p>
-
-<p style="margin: 15px 0px;">
-	<a href="{{ link }}" rel="nofollow" class="btn btn-primary">{{ _("Hoàn tất đăng ký") }}</a>
-</p>
-
+<p>{{ _("Xin chào") }} {{ first_name | e }}{% if last_name %} {{ last_name | e }}{% endif %},</p>
+<p>{{ _("Cảm ơn bạn đã đăng ký sử dụng NextGRP") }}.</p>
+<p>{{ _("Một tài khoản mới đã được tạo cho bạn tại") }} <a href="{{ site_url | e }}">{{ site_url | e }}</a>.</p>
+<p>{{ _("ID đăng nhập của bạn là") }}: <b>{{ user | e }}</b></p>
+<p>{{ _("Nhấp vào liên kết bên dưới để hoàn tất đăng ký và đặt lại mật khẩu") }}.</p>
+<p style="margin: 15px 0px;"><a href="{{ link | e }}" rel="nofollow" class="btn btn-primary">{{ _("Hoàn tất đăng ký") }}</a></p>
 {% if created_by != "Administrator" %}
-<br>
-<p style="margin-top: 15px">
-	{{_("Cảm ơn")}},<br>
-	{{ created_by }}
-</p>
+<p>{{ _("Cảm ơn") }},<br>{{ created_by | e }}</p>
 {% endif %}
-<br>
-<p>
-	{{_("Bạn cũng có thể sao chép và dán liên kết sau vào trình duyệt của mình")}}<br>
-	<a href="{{ link }}">{{ link }}</a>
-</p>
+<p>{{ _("Bạn cũng có thể sao chép và dán liên kết sau vào trình duyệt của mình") }}<br><a href="{{ link | e }}">{{ link | e }}</a></p>

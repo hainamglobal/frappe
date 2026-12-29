@@ -1,10 +1,10 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
-import base64
 import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import frappe
 import frappe.utils
@@ -16,22 +16,49 @@ if TYPE_CHECKING:
 	from frappe.core.doctype.user.user import User
 
 
-class SignupDisabledError(frappe.PermissionError):
-	...
+class SignupDisabledError(frappe.PermissionError): ...
+
+
+def build_oauth_url(base_url: str, url: str | None = None) -> str:
+	"""
+	Build a complete OAuth authorization URL.
+
+	This helper constructs a full OAuth URL starting from a given base URL.
+
+	If `url` is omitted, the function simply returns the normalized base URL.  If the
+	`url` contains the relative or absolute path, the function will return this
+	appended to the base URL.  If the `url` contains a `scheme` (e.g. "https://" and a
+	`netloc` (e.g. "www.example.com")), the function will return the passed `url` alone.
+
+	Args:
+		base_url (str): The base OAuth endpoint (e.g. "https://example.com").
+		url (str | None): An optional path or override URL to combine with the base.
+
+	Returns:
+		str: The fully qualified OAuth URL ready for use in redirects or API calls.
+	"""
+	if url is None:
+		return base_url
+	parsed = urlparse(url)
+	if not (parsed.scheme and parsed.netloc):
+		return base_url + url
+	return url
 
 
 def get_oauth2_providers() -> dict[str, dict]:
 	out = {}
 	providers = frappe.get_all("Social Login Key", fields=["*"])
 	for provider in providers:
-		authorize_url, access_token_url = provider.authorize_url, provider.access_token_url
-		if provider.custom_base_url:
-			authorize_url = provider.base_url + provider.authorize_url
-			access_token_url = provider.base_url + provider.access_token_url
+		authorize_url, access_token_url, api_endpoint_url = (
+			provider.authorize_url,
+			provider.access_token_url,
+			provider.api_endpoint,
+		)
 
-		# Keycloak needs this, the base URL also has a route, that urljoin() ignores
-		if provider.name == "keycloak":
-			provider.api_endpoint = provider.base_url + provider.api_endpoint
+		if provider.custom_base_url:
+			authorize_url = build_oauth_url(provider.base_url, provider.authorize_url)
+			access_token_url = build_oauth_url(provider.base_url, provider.access_token_url)
+			api_endpoint_url = build_oauth_url(provider.base_url, provider.api_endpoint)
 
 		out[provider.name] = {
 			"flow_params": {
@@ -41,7 +68,7 @@ def get_oauth2_providers() -> dict[str, dict]:
 				"base_url": provider.base_url,
 			},
 			"redirect_uri": provider.redirect_url,
-			"api_endpoint": provider.api_endpoint,
+			"api_endpoint": api_endpoint_url,
 		}
 		if provider.auth_url_data:
 			out[provider.name]["auth_url_data"] = json.loads(provider.auth_url_data)
@@ -64,19 +91,40 @@ def get_oauth_keys(provider: str) -> dict[str, str]:
 	}
 
 
+OAUTH_LOGIN_FLOW_CACHE_PREFIX = "frappe_oauth_login"
+
+
+def create_oauth_state(redirect_to: str | None) -> str:
+	"""Create a single-use token referencing this login attempt's `redirect_to`.
+
+	The returned token is what gets sent to the OAuth provider as `state`.
+	"""
+	state = frappe.generate_hash(length=32)
+	frappe.cache.set_value(f"{OAUTH_LOGIN_FLOW_CACHE_PREFIX}:{state}", redirect_to or "", expires_in_sec=600)
+	return state
+
+
+def consume_oauth_state(state: str) -> str | None:
+	"""Look up and invalidate the redirect_to stored for this login attempt.
+
+	Returns None if `state` doesn't reference a known, unused login attempt.
+	"""
+	if not state:
+		return None
+	key = f"{OAUTH_LOGIN_FLOW_CACHE_PREFIX}:{state}"
+	redirect_to = frappe.cache.get_value(key)
+	frappe.cache.delete_value(key)
+	return redirect_to
+
+
 def get_oauth2_authorize_url(provider: str, redirect_to: str) -> str:
 	flow = get_oauth2_flow(provider)
 
-	state = {
-		"site": frappe.utils.get_url(),
-		"token": frappe.generate_hash(),
-		"redirect_to": redirect_to,
-	}
+	state = create_oauth_state(redirect_to)
 
-	# relative to absolute url
 	data = {
 		"redirect_uri": get_redirect_uri(provider),
-		"state": base64.b64encode(bytes(json.dumps(state).encode("utf-8"))),
+		"state": state,
 	}
 
 	oauth2_providers = get_oauth2_providers()
@@ -129,6 +177,9 @@ def login_via_oauth2_id_token(provider: str, code: str, state: str, decoder: Cal
 def get_info_via_oauth(provider: str, code: str, decoder: Callable | None = None, id_token: bool = False):
 	import jwt
 
+	if not frappe.db.get_value("Social Login Key", provider, "enable_social_login"):
+		frappe.throw(_("Login with {0} is not enabled").format(provider.title()), frappe.PermissionError)
+
 	flow = get_oauth2_flow(provider)
 	oauth2_providers = get_oauth2_providers()
 
@@ -160,7 +211,7 @@ def get_info_via_oauth(provider: str, code: str, decoder: Callable | None = None
 			email_dict = next(filter(lambda x: x.get("primary"), emails))
 			info["email"] = email_dict.get("email")
 
-	if not (info.get("email_verified") or info.get("email")):
+	if not (info.get("email_verified") or get_email(info)):
 		frappe.throw(_("Email not verified with {0}").format(provider.title()))
 
 	return info
@@ -170,22 +221,24 @@ def login_oauth_user(
 	data: dict | str,
 	*,
 	provider: str | None = None,
-	state: dict | str,
+	state: str,
 	generate_login_token: bool = False,
 ):
-	# json.loads data and state
 	if isinstance(data, str):
 		data = json.loads(data)
 
-	if isinstance(state, str):
-		state = base64.b64decode(state)
-		state = json.loads(state.decode("utf-8"))
-
-	if not (state and state["token"]):
-		frappe.respond_as_web_page(_("Invalid Request"), _("Token is missing"), http_status_code=417)
+	redirect_to = consume_oauth_state(state)
+	if redirect_to is None:
+		frappe.respond_as_web_page(
+			_("Invalid Request"),
+			_("Your login attempt is invalid or has expired. Please try again."),
+			http_status_code=417,
+		)
 		return
 
-	user = get_email(data)
+	# All user emails are stored as lowercase, but OAuth provider could have it in mixed case.
+	# We pass the email as-is to LoginManager, which could result in a session with an incorrect email.
+	user = get_email(data).lower()
 
 	if not user:
 		frappe.respond_as_web_page(
@@ -217,10 +270,9 @@ def login_oauth_user(
 		frappe.response["login_token"] = login_token
 
 	else:
-		redirect_to = state.get("redirect_to")
 		redirect_post_login(
 			desk_user=frappe.local.response.get("message") == "Logged In",
-			redirect_to=redirect_to,
+			redirect_to=redirect_to or None,
 			provider=provider,
 		)
 
@@ -234,7 +286,7 @@ def get_user_record(user: str, data: dict, provider: str) -> "User":
 		if not provider_allows_signup(provider):
 			raise SignupDisabledError
 
-	user: "User" = frappe.new_doc("User")
+	user: User = frappe.new_doc("User")
 
 	if gender := data.get("gender", "").title():
 		frappe.get_doc({"doctype": "Gender", "gender": gender}).insert(
@@ -263,7 +315,7 @@ def update_oauth_user(user: str, data: dict, provider: str):
 	if isinstance(data.get("location"), dict):
 		data["location"] = data["location"].get("name")
 
-	user: "User" = get_user_record(user, data, provider)
+	user: User = get_user_record(user, data, provider)
 	update_user_record = user.is_new()
 
 	if not user.enabled:
@@ -301,7 +353,7 @@ def update_oauth_user(user: str, data: dict, provider: str):
 
 
 def get_first_name(data: dict) -> str:
-	return data.get("first_name") or data.get("given_name") or data.get("name")
+	return data.get("first_name") or data.get("given_name") or data.get("name") or data.get("login")
 
 
 def get_last_name(data: dict) -> str:

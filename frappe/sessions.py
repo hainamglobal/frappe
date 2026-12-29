@@ -6,8 +6,9 @@ Boot session from cache or build
 Session bootstraps info needed by common client side activities including
 permission, homepage, default variables, system defaults etc
 """
+
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import unquote
 
 import redis
@@ -72,11 +73,9 @@ def get_sessions_to_clear(user=None, keep_current=False, force=False):
 			offset = max(0, offset - 1)
 		session_id = session_id.where(session.sid != frappe.session.sid)
 
-	query = (
-		session_id.select(session.sid).offset(offset).limit(100).orderby(session.lastupdate, order=Order.desc)
-	)
+	query = session_id.select(session.sid).orderby(session.lastupdate, order=Order.desc)
 
-	return query.run(pluck=True)
+	return query.run(pluck=True)[offset:]
 
 
 def delete_session(sid=None, user=None, reason="Session Expired"):
@@ -129,6 +128,9 @@ def get():
 	"""get session boot info"""
 	from frappe.boot import get_bootinfo, get_unseen_notes
 	from frappe.utils.change_log import get_change_log
+	from frappe.utils.legacy_gravatar_cleanup import (
+		should_show_gravatar_deletion_prompt,
+	)
 
 	bootinfo = None
 	if not getattr(frappe.conf, "disable_session_cache", None):
@@ -169,7 +171,7 @@ def get():
 	bootinfo["lang"] = frappe.translate.get_user_lang()
 	bootinfo["disable_async"] = frappe.conf.disable_async
 
-	bootinfo["setup_complete"] = cint(frappe.get_system_settings("setup_complete"))
+	bootinfo["setup_complete"] = frappe.is_setup_complete()
 	apps = get_apps() or []
 	bootinfo["apps_data"] = {
 		"apps": apps,
@@ -181,6 +183,7 @@ def get():
 	bootinfo["user"]["impersonated_by"] = frappe.session.data.get("impersonated_by")
 	bootinfo["navbar_settings"] = frappe.get_cached_doc("Navbar Settings")
 	bootinfo.has_app_updates = has_app_update_notifications()
+	bootinfo.show_gravatar_deletion_prompt = should_show_gravatar_deletion_prompt()
 
 	return bootinfo
 
@@ -204,7 +207,7 @@ def generate_csrf_token():
 
 
 class Session:
-	__slots__ = ("user", "user_type", "full_name", "data", "time_diff", "sid", "_update_in_cache")
+	__slots__ = ("_update_in_cache", "data", "full_name", "sid", "time_diff", "user", "user_type")
 
 	def __init__(
 		self,
@@ -228,6 +231,8 @@ class Session:
 
 		if resume:
 			self.resume()
+			if self.user != "Guest":
+				self.validate_user()
 
 		else:
 			if self.user:
@@ -264,6 +269,7 @@ class Session:
 			self.data.data.update(
 				{
 					"last_updated": frappe.utils.now(),
+					"creation": frappe.utils.now(),
 					"session_expiry": get_expiry_period(),
 					"full_name": self.full_name,
 					"user_type": self.user_type,
@@ -325,7 +331,7 @@ class Session:
 
 		r = self.get_session_data()
 
-		if not r:
+		if not (r and r.get("user")):
 			frappe.response["session_expired"] = 1
 			clear_cookies()
 			self.sid = "Guest"
@@ -338,7 +344,7 @@ class Session:
 			return frappe._dict({"user": "Guest"})
 
 		data = self.get_session_data_from_cache()
-		if not data:
+		if not (data and data.get("user")):
 			self._update_in_cache = True
 			data = self.get_session_data_from_db()
 		return data
@@ -357,7 +363,7 @@ class Session:
 
 			if self.time_diff > expiry or (
 				(session_end := session_data.get("session_end"))
-				and datetime.now(tz=timezone.utc) > datetime.fromisoformat(session_end)
+				and datetime.now(tz=UTC) > datetime.fromisoformat(session_end)
 			):
 				self._delete_session()
 				data = None
@@ -375,7 +381,7 @@ class Session:
 		).run()
 
 		if record:
-			data = frappe._dict(frappe.safe_eval(record and record[0][1] or "{}"))
+			data = frappe._dict(frappe.safe_eval((record and record[0][1]) or "{}"))
 			data.user = record[0][0]
 		else:
 			self._delete_session()
@@ -405,9 +411,11 @@ class Session:
 		last_updated = frappe.cache.hget("last_db_session_update", self.sid)
 		time_diff = frappe.utils.time_diff_in_seconds(now, last_updated) if last_updated else None
 
+		threshold = min(get_expiry_in_seconds() / 2, 600) or 600
+
 		# database persistence is secondary, don't update it too often
 		updated_in_db = False
-		if (force or (time_diff is None) or (time_diff > 600)) and not frappe.flags.read_only:
+		if (force or (time_diff is None) or (time_diff > threshold)) and not frappe.flags.read_only:
 			self.data.data.last_updated = now
 			self.data.data.lang = str(frappe.lang)
 			# update sessions table

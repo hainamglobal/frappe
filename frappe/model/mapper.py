@@ -4,20 +4,26 @@ import json
 
 import frappe
 from frappe import _
+from frappe.handler import is_valid_http_method
 from frappe.model import child_table_fields, default_fields, table_fields
+from frappe.model.document import Document
 from frappe.utils import cstr
 
 
 @frappe.whitelist()
-def make_mapped_doc(method, source_name, selected_children=None, args=None):
+def make_mapped_doc(
+	method: str, source_name: str, selected_children: str | None = None, args: str | None = None
+):
 	"""Returns the mapped document calling the given mapper method.
 	Sets selected_children as flags for the `get_mapped_doc` method.
 
 	Called from `open_mapped_doc` from create_new.js"""
-	method = frappe.get_attr(frappe.override_whitelisted_method(method))
+	resolved_method_path = frappe.override_whitelisted_method(method)
+	method = frappe.get_attr(resolved_method_path)
 
 	if method not in frappe.whitelisted:
 		raise frappe.PermissionError
+	is_valid_http_method(method)
 
 	if selected_children:
 		selected_children = json.loads(selected_children)
@@ -31,15 +37,17 @@ def make_mapped_doc(method, source_name, selected_children=None, args=None):
 
 
 @frappe.whitelist()
-def map_docs(method, source_names, target_doc, args=None):
+def map_docs(method: str, source_names: str, target_doc: Document | dict | str, args: str | None = None):
 	'''Returns the mapped document calling the given mapper method
 	with each of the given source docs on the target doc
 
 	:param args: Args as string to pass to the mapper method
 	E.g. args: "{ 'supplier': 'XYZ' }"'''
-	method = frappe.get_attr(frappe.override_whitelisted_method(method))
+	resolved_method_path = frappe.override_whitelisted_method(method)
+	method = frappe.get_attr(resolved_method_path)
 	if method not in frappe.whitelisted:
 		raise frappe.PermissionError
+	is_valid_http_method(method)
 
 	for src in json.loads(source_names):
 		_args = (src, target_doc, json.loads(args)) if args else (src, target_doc)
@@ -233,9 +241,6 @@ def map_fetch_fields(target_doc, df, no_copy_fields):
 
 	# options should be like "link_fieldname.fieldname_in_liked_doc"
 	for fetch_df in target_doc.meta.get("fields", {"fetch_from": f"^{df.fieldname}."}):
-		if not (fetch_df.fieldtype == "Read Only" or fetch_df.read_only):
-			continue
-
 		if (
 			not target_doc.get(fetch_df.fieldname) or fetch_df.fieldtype == "Read Only"
 		) and fetch_df.fieldname not in no_copy_fields:

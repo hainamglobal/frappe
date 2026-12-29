@@ -13,6 +13,12 @@ class Tag(Document):
 
 	from typing import TYPE_CHECKING
 
+	if TYPE_CHECKING:
+		from frappe.types import DF
+
+		description: DF.SmallText | None
+	# end: auto-generated types
+
 	def after_insert(self):
 		self.sync_drive_tag()
 
@@ -23,46 +29,21 @@ class Tag(Document):
 		self.delete_drive_tag()
 
 	def sync_drive_tag(self):
-		if frappe.db.exists(
-			"Drive Tag",
-			{"frappe_tag": self.name}
-		):
+		if not frappe.db.exists("DocType", "Drive Tag") or not frappe.get_meta("Drive Tag").has_field("frappe_tag"):
 			return
+		if not frappe.db.exists("Drive Tag", {"frappe_tag": self.name}):
+			frappe.get_doc({
+				"doctype": "Drive Tag", "title": self.name, "color": "gray", "frappe_tag": self.name
+			}).insert(ignore_permissions=True)
 
-		frappe.get_doc({
-			"doctype": "Drive Tag",
-			"title": self.name,
-			"color": "gray",
-			"frappe_tag": self.name,
-		}).insert(ignore_permissions=True)
-	
 	def delete_drive_tag(self):
-		drive_tag = frappe.db.get_value(
-			"Drive Tag",
-			{"frappe_tag": self.name},
-			"name"
-		)
-
-		if not drive_tag:
+		if not frappe.db.exists("DocType", "Drive Tag") or not frappe.get_meta("Drive Tag").has_field("frappe_tag"):
 			return
-
-		frappe.db.delete(
-			"Drive Entity Tag",
-			{"tag": drive_tag}
-		)
-
-		frappe.delete_doc(
-			"Drive Tag",
-			drive_tag,
-			ignore_permissions=True
-		)
-
-	if TYPE_CHECKING:
-		from frappe.types import DF
-
-		description: DF.SmallText | None
-	# end: auto-generated types
-	pass
+		drive_tag = frappe.db.get_value("Drive Tag", {"frappe_tag": self.name}, "name")
+		if drive_tag:
+			if frappe.db.exists("DocType", "Drive Entity Tag"):
+				frappe.db.delete("Drive Entity Tag", {"tag": drive_tag})
+			frappe.delete_doc("Drive Tag", drive_tag, ignore_permissions=True)
 
 
 def check_user_tags(dt):
@@ -76,7 +57,7 @@ def check_user_tags(dt):
 
 
 @frappe.whitelist()
-def add_tag(tag, dt, dn, color=None):
+def add_tag(tag: str, dt: str, dn: str, color: str | None = None):
 	"adds a new tag to a record, and creates the Tag master"
 	DocTags(dt).add(dn, tag)
 
@@ -84,7 +65,7 @@ def add_tag(tag, dt, dn, color=None):
 
 
 @frappe.whitelist()
-def add_tags(tags, dt, docs, color=None):
+def add_tags(tags: str | list[str], dt: str, docs: str | list[str], color: str | None = None):
 	"adds a new tag to a record, and creates the Tag master"
 	tags = frappe.parse_json(tags)
 	docs = frappe.parse_json(docs)
@@ -94,20 +75,20 @@ def add_tags(tags, dt, docs, color=None):
 
 
 @frappe.whitelist()
-def remove_tag(tag, dt, dn):
+def remove_tag(tag: str, dt: str, dn: str):
 	"removes tag from the record"
 	DocTags(dt).remove(dn, tag)
 
 
 @frappe.whitelist()
-def get_tagged_docs(doctype, tag):
+def get_tagged_docs(doctype: str, tag: str):
 	frappe.has_permission(doctype, throw=True)
 	doctype = DocType(doctype)
 	return (frappe.qb.from_(doctype).where(doctype._user_tags.like(tag)).select(doctype.name)).run()
 
 
 @frappe.whitelist()
-def get_tags(doctype, txt):
+def get_tags(doctype: str, txt: str):
 	tag = frappe.get_list("Tag", filters=[["name", "like", f"%{txt}%"]])
 	tags = [t.name for t in tag]
 
@@ -155,9 +136,7 @@ class DocTags:
 			tl = unique(filter(lambda x: x, tl))
 			tags = "," + ",".join(tl)
 		try:
-			frappe.db.sql(
-				"update `tab{}` set _user_tags={} where name={}".format(self.dt, "%s", "%s"), (tags, dn)
-			)
+			frappe.db.set_value(self.dt, dn, "_user_tags", tags, update_modified=False)
 			doc = frappe.get_doc(self.dt, dn)
 			update_tags(doc, tags)
 		except Exception as e:
@@ -170,7 +149,7 @@ class DocTags:
 				self.update(dn, tl)
 			else:
 				raise
-	
+
 	def setup(self):
 		"""adds the _user_tags column if not exists"""
 		from frappe.database.schema import add_column
@@ -222,7 +201,7 @@ def update_tags(doc, tags):
 
 
 @frappe.whitelist()
-def get_documents_for_tag(tag):
+def get_documents_for_tag(tag: str):
 	"""
 	Search for given text in Tag Link
 	:param tag: tag to be searched

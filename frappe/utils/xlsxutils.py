@@ -1,19 +1,34 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
+import datetime
 import re
 from io import BytesIO
 
 import openpyxl
 import xlrd
 from openpyxl import load_workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook.child import INVALID_TITLE_REGEX
 
 import frappe
+from frappe.utils.csvutils import FORMULA_TRIGGER_CHARS
 from frappe.utils.html_utils import unescape_html
 
-ILLEGAL_CHARACTERS_RE = re.compile(r"[\000-\010]|[\013-\014]|[\016-\037]")
+ILLEGAL_CHARACTERS_RE = re.compile(
+	r"[\000-\010]|[\013-\014]|[\016-\037]|\uFEFF|\uFFFE|\uFFFF|[\uD800-\uDFFF]"
+)
+
+
+def get_excel_date_format():
+	date_format = frappe.get_system_settings("date_format")
+	time_format = frappe.get_system_settings("time_format")
+
+	# Excel-compatible format
+	date_format = date_format.replace("mm", "MM")
+
+	return date_format, time_format
 
 
 # return xlsx file object
@@ -32,6 +47,8 @@ def make_xlsx(data, sheet_name, wb=None, column_widths=None):
 	row1 = ws.row_dimensions[1]
 	row1.font = Font(name="Calibri", bold=True)
 
+	date_format, time_format = get_excel_date_format()
+
 	for row in data:
 		clean_row = []
 		for item in row:
@@ -44,7 +61,21 @@ def make_xlsx(data, sheet_name, wb=None, column_widths=None):
 				# Remove illegal characters from the string
 				value = ILLEGAL_CHARACTERS_RE.sub("", value)
 
-			clean_row.append(value)
+			if isinstance(value, datetime.date | datetime.datetime):
+				number_format = date_format
+				if isinstance(value, datetime.datetime):
+					number_format = f"{date_format} {time_format}"
+
+				cell = WriteOnlyCell(ws, value=value)
+				cell.number_format = number_format
+				clean_row.append(cell)
+			elif isinstance(value, str) and value.startswith(FORMULA_TRIGGER_CHARS):
+				# force literal text so the cell isn't parsed as a formula
+				cell = WriteOnlyCell(ws, value=value)
+				cell.data_type = "s"
+				clean_row.append(cell)
+			else:
+				clean_row.append(value)
 
 		ws.append(clean_row)
 
@@ -75,7 +106,7 @@ def handle_html(data):
 	return ", ".join(value.split("# "))
 
 
-def read_xlsx_file_from_attached_file(file_url=None, fcontent=None, filepath=None):
+def read_xlsx_file_from_attached_file(file_url=None, fcontent=None, filepath=None, *, read_only=False):
 	if file_url:
 		_file = frappe.get_doc("File", {"file_url": file_url})
 		filename = _file.get_full_path()
@@ -87,10 +118,12 @@ def read_xlsx_file_from_attached_file(file_url=None, fcontent=None, filepath=Non
 		return
 
 	rows = []
-	wb1 = load_workbook(filename=filename, data_only=True)
+	wb1 = load_workbook(filename=filename, data_only=True, read_only=read_only)
 	ws1 = wb1.active
 	for row in ws1.iter_rows():
 		rows.append([cell.value for cell in row])
+	if read_only:
+		wb1.close()
 	return rows
 
 
