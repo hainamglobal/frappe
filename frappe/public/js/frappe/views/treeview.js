@@ -321,7 +321,7 @@ frappe.views.TreeView = class TreeView {
 		var node = me.tree.get_selected_node();
 
 		if (!(node && node.expandable)) {
-			frappe.msgprint(__("Select a group node first."));
+			frappe.msgprint(__("Select a group {0} first.", [__(me.doctype)]));
 			return;
 		}
 
@@ -341,10 +341,8 @@ frappe.views.TreeView = class TreeView {
 		d.set_values(args);
 
 		// create
-		d.set_primary_action(__("Create New"), function () {
+		d.set_primary_action(__("Create New"), function (v) {
 			var btn = this;
-			var v = d.get_values();
-			if (!v) return;
 
 			v.parent = node.label;
 			v.doctype = me.doctype;
@@ -381,8 +379,10 @@ frappe.views.TreeView = class TreeView {
 			{
 				fieldtype: "Check",
 				fieldname: "is_group",
-				label: __("Group Node"),
-				description: __("Further nodes can be only created under 'Group' type nodes"),
+				label: __("Is Group"),
+				description: __(
+					"Further sub-groups can only be created under records marked as 'Group'"
+				),
 			},
 		];
 
@@ -449,7 +449,7 @@ frappe.views.TreeView = class TreeView {
 			{
 				label: __("View List"),
 				action: function () {
-					frappe.set_route("List", me.doctype);
+					frappe.set_route(["List", me.doctype, "List"]);
 				},
 			},
 			{

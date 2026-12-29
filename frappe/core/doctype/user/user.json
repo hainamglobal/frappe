@@ -57,6 +57,7 @@
   "view_switcher",
   "form_settings_section",
   "form_sidebar",
+  "form_navigation_buttons",
   "timeline",
   "dashboard",
   "change_password",
@@ -512,7 +513,7 @@
    "permlevel": 1
   },
   {
-   "description": "Restrict user from this IP address only. Multiple IP addresses can be added by separating with commas. Also accepts partial IP addresses like (111.111.111)",
+   "description": "Allow this user to log in only from these networks, in CIDR notation. Separate multiple networks with commas, e.g. 10.0.0.0/24, 203.0.113.7/32, 2001:db8::/32. A single address is saved as /32 (IPv4) or /128 (IPv6).",
    "fieldname": "restrict_ip",
    "fieldtype": "Small Text",
    "label": "Restrict IP",
@@ -598,6 +599,7 @@
    "unique": 1
   },
   {
+   "description": "<a href=\"https://docs.frappe.io/framework/user/en/api/rest#1-token-based-authentication\" target=\"_blank\">\n  Click here to learn about token-based authentication\n</a>",
    "fieldname": "generate_keys",
    "fieldtype": "Button",
    "label": "Generate Keys",
@@ -811,6 +813,12 @@
    "fieldname": "dashboard",
    "fieldtype": "Check",
    "label": "Dashboard"
+  },
+  {
+   "default": "1",
+   "fieldname": "form_navigation_buttons",
+   "fieldtype": "Check",
+   "label": "Navigation Buttons"
   }
  ],
  "icon": "fa fa-user",
@@ -874,7 +882,7 @@
   }
  ],
  "make_attachments_public": 1,
- "modified": "2025-03-17 11:29:39.254304",
+ "modified": "2026-12-15 03:35:48.316362",
  "modified_by": "Administrator",
  "module": "Core",
  "name": "User",

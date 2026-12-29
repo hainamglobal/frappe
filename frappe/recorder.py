@@ -250,9 +250,7 @@ class Recorder:
 		if self.config.profile or self.profiler:
 			self.profiler.disable()
 			profiler_output = io.StringIO()
-			pstats.Stats(self.profiler, stream=profiler_output).strip_dirs().sort_stats(
-				"cumulative"
-			).print_stats()
+			pstats.Stats(self.profiler, stream=profiler_output).sort_stats("cumulative").print_stats()
 			profile = profiler_output.getvalue()
 			profiler_output.close()
 			return profile
@@ -363,7 +361,7 @@ def stop(*args, **kwargs):
 @frappe.whitelist()
 @do_not_record
 @administrator_only
-def get(uuid=None, *args, **kwargs):
+def get(uuid: str | None = None, *args, **kwargs):
 	if uuid:
 		result = frappe.cache.hget(RECORDER_REQUEST_HASH, uuid)
 	else:

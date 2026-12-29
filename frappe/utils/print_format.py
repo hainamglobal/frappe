@@ -1,6 +1,7 @@
 import http
 import json
 import os
+import tempfile
 import uuid
 from io import BytesIO
 from typing import Literal
@@ -10,8 +11,10 @@ from pypdf import PdfWriter
 import frappe
 from frappe import _
 from frappe.core.doctype.access_log.access_log import make_access_log
+from frappe.model.document import Document
 from frappe.translate import print_language
 from frappe.utils.deprecations import deprecated
+from frappe.utils.jinja import render_template
 from frappe.utils.pdf import get_pdf
 
 no_cache = 1
@@ -37,7 +40,7 @@ def download_multi_pdf(
 	return _download_multi_pdf(doctype, name, format, no_letterhead, letterhead, options)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def download_multi_pdf_async(
 	doctype: str | dict[str, list[str]],
 	name: str | list[str],
@@ -64,6 +67,7 @@ def download_multi_pdf_async(
 		no_letterhead=no_letterhead,
 		letterhead=letterhead,
 		options=options,
+		language=frappe.local.lang,
 		queue="long" if doc_count > 20 else "short",
 	)
 	frappe.local.response["http_status_code"] = http.HTTPStatus.CREATED
@@ -78,6 +82,7 @@ def _download_multi_pdf(
 	letterhead: str | None = None,
 	options: str | None = None,
 	task_id: str | None = None,
+	language: str | None = None,
 ):
 	"""Return a PDF compiled by concatenating multiple documents.
 
@@ -122,6 +127,15 @@ def _download_multi_pdf(
 	if isinstance(options, str):
 		options = json.loads(options)
 
+	format_language = format and frappe.db.get_value("Print Format", format, "default_print_language")
+
+	def document_language(print_doctype, print_name):
+		"""The document's own language, then the format's default, then the requesting user's language."""
+		doc_language = None
+		if frappe.get_meta(print_doctype).has_field("language"):
+			doc_language = frappe.db.get_value(print_doctype, print_name, "language")
+		return doc_language or format_language or language
+
 	if not isinstance(doctype, dict):
 		result = json.loads(name)
 		total_docs = len(result)
@@ -130,16 +144,17 @@ def _download_multi_pdf(
 		# Concatenating pdf files
 		for idx, ss in enumerate(result):
 			try:
-				pdf_writer = frappe.get_print(
-					doctype,
-					ss,
-					format,
-					as_pdf=True,
-					output=pdf_writer,
-					no_letterhead=no_letterhead,
-					letterhead=letterhead,
-					pdf_options=options,
-				)
+				with print_language(document_language(doctype, ss)):
+					pdf_writer = frappe.get_print(
+						doctype,
+						ss,
+						format,
+						as_pdf=True,
+						output=pdf_writer,
+						no_letterhead=no_letterhead,
+						letterhead=letterhead,
+						pdf_options=options,
+					)
 			except Exception:
 				if task_id:
 					frappe.publish_realtime(task_id=task_id, message={"message": "Failed"})
@@ -167,16 +182,17 @@ def _download_multi_pdf(
 			filename += f"{doctype_name}_"
 			for doc_name in doctype[doctype_name]:
 				try:
-					pdf_writer = frappe.get_print(
-						doctype_name,
-						doc_name,
-						format,
-						as_pdf=True,
-						output=pdf_writer,
-						no_letterhead=no_letterhead,
-						letterhead=letterhead,
-						pdf_options=options,
-					)
+					with print_language(document_language(doctype_name, doc_name)):
+						pdf_writer = frappe.get_print(
+							doctype_name,
+							doc_name,
+							format,
+							as_pdf=True,
+							output=pdf_writer,
+							no_letterhead=no_letterhead,
+							letterhead=letterhead,
+							pdf_options=options,
+						)
 				except Exception:
 					if task_id:
 						frappe.publish_realtime(task_id=task_id, message="Failed")
@@ -213,7 +229,11 @@ def _download_multi_pdf(
 				}
 			)
 			_file.save()
-			frappe.publish_realtime(f"task_complete:{task_id}", message={"file_url": _file.unique_url})
+			frappe.publish_realtime(
+				f"task_complete:{task_id}",
+				message={"file_url": _file.unique_url},
+				user=frappe.session.user,
+			)
 		else:
 			frappe.local.response.filecontent = merged_pdf.getvalue()
 			frappe.local.response.type = "pdf"
@@ -230,11 +250,11 @@ def read_multi_pdf(output: PdfWriter) -> bytes:
 def download_pdf(
 	doctype: str,
 	name: str,
-	format=None,
-	doc=None,
-	no_letterhead=0,
-	language=None,
-	letterhead=None,
+	format: str | None = None,
+	doc: Document | None = None,
+	no_letterhead: bool | int = 0,
+	language: str | None = None,
+	letterhead: str | None = None,
 	pdf_generator: Literal["wkhtmltopdf", "chrome"] | None = None,
 ):
 	doc = doc or frappe.get_doc(doctype, name)
@@ -258,16 +278,75 @@ def download_pdf(
 
 
 @frappe.whitelist()
-def report_to_pdf(html, orientation="Landscape"):
+def report_to_pdf(html: str, orientation: str = "Landscape"):
 	make_access_log(file_type="PDF", method="PDF", page=html)
 	frappe.local.response.filename = "report.pdf"
-	frappe.local.response.filecontent = get_pdf(html, {"orientation": orientation})
+	frappe.local.response.filecontent = get_pdf(
+		html,
+		{
+			"orientation": orientation,
+			"load-error-handling": "ignore",
+		},
+		smart_shrinking=True,
+	)
 	frappe.local.response.type = "pdf"
 
 
 @frappe.whitelist()
+def render_letterhead_for_print(letterhead: str | None = None, doc: dict | str | None = None) -> dict:
+	"""Render letterhead HTML (header/footer) with Jinja for report printing."""
+
+	if not frappe.has_permission("Letter Head", "read"):
+		return {}
+
+	if isinstance(doc, str):
+		try:
+			doc = json.loads(doc)
+		except Exception:
+			doc = {}
+
+	letter_head = frappe._dict(
+		frappe.db.get_value(
+			"Letter Head",
+			letterhead or {"is_default": 1},
+			["content", "footer", "header_script", "footer_script"],
+			as_dict=True,
+		)
+		or {}
+	)
+
+	from bs4 import BeautifulSoup
+
+	context_doc = frappe._dict(doc or {})
+	rendered = {}
+
+	# Jinja branches can leave a tag open; unbalanced, the PDF parser folds the report body into the header.
+	if letter_head.content:
+		header = render_template(letter_head.content, {"doc": context_doc})
+		header = str(BeautifulSoup(header, "html.parser"))
+		if letter_head.header_script:
+			header += f"\n<script>\n{letter_head.header_script}\n</script>\n"
+		rendered["header"] = header
+
+	if letter_head.footer:
+		footer = render_template(letter_head.footer, {"doc": context_doc})
+		footer = str(BeautifulSoup(footer, "html.parser"))
+		if letter_head.footer_script:
+			footer += f"\n<script>\n{letter_head.footer_script}\n</script>\n"
+		rendered["footer"] = footer
+
+	return rendered
+
+
+@frappe.whitelist()
 def print_by_server(
-	doctype, name, printer_setting, print_format=None, doc=None, no_letterhead=0, file_path=None
+	doctype: str,
+	name: str | int,
+	printer_setting: str,
+	print_format: str | None = None,
+	doc: Document | None = None,
+	no_letterhead: bool | int = 0,
+	file_path: str | None = None,  # backward compatibility
 ):
 	print_settings = frappe.get_doc("Network Printer Settings", printer_setting)
 	try:
@@ -275,6 +354,7 @@ def print_by_server(
 	except ImportError:
 		frappe.throw(_("You need to install pycups to use this feature!"))
 
+	file_path = None
 	try:
 		cups.setServer(print_settings.server_ip)
 		cups.setPort(print_settings.port)
@@ -283,9 +363,9 @@ def print_by_server(
 		output = frappe.get_print(
 			doctype, name, print_format, doc=doc, no_letterhead=no_letterhead, as_pdf=True, output=output
 		)
-		if not file_path:
-			file_path = os.path.join("/", "tmp", f"frappe-pdf-{frappe.generate_hash()}.pdf")
-		output.write(open(file_path, "wb"))
+		with tempfile.NamedTemporaryFile(prefix="frappe-pdf-", suffix=".pdf", delete=False) as f:
+			file_path = f.name
+			output.write(f)
 		conn.printFile(print_settings.printer_name, file_path, name, {})
 	except OSError as e:
 		if (
@@ -297,3 +377,6 @@ def print_by_server(
 			frappe.throw(_("PDF generation failed"))
 	except cups.IPPError:
 		frappe.throw(_("Printing failed"))
+	finally:
+		if file_path:
+			os.remove(file_path)

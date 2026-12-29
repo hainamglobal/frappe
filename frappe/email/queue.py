@@ -1,16 +1,20 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
+from datetime import timedelta
 
 import frappe
 from frappe import _, msgprint
 from frappe.utils import cint, cstr, get_url, now_datetime
 from frappe.utils.data import getdate
+from frappe.utils.password import decrypt, encrypt
 from frappe.utils.verified_command import get_signed_params, verify_request
 
 # After this percent of failures in every batch, entire batch is aborted.
 # This usually indicates a systemic failure so we shouldn't keep trying to send emails.
 EMAIL_QUEUE_BATCH_FAILURE_THRESHOLD_PERCENT = 0.33
 EMAIL_QUEUE_BATCH_FAILURE_THRESHOLD_COUNT = 10
+
+UNSUBSCRIBE_METHOD = "/api/method/frappe.email.queue.unsubscribe"
 
 
 def get_emails_sent_this_month(email_account=None):
@@ -81,8 +85,13 @@ def get_unsubscribe_message(unsubscribe_message: str, expose_recipients: str) ->
 
 
 def get_unsubcribed_url(reference_doctype, reference_name, email, unsubscribe_method, unsubscribe_params):
+	recipient = (
+		{"token": encrypt(cstr(email))}
+		if unsubscribe_method == UNSUBSCRIBE_METHOD
+		else {"email": cstr(email)}
+	)
 	params = {
-		"email": cstr(email),
+		**recipient,
 		"doctype": cstr(reference_doctype),
 		"name": cstr(reference_name),
 	}
@@ -92,11 +101,14 @@ def get_unsubcribed_url(reference_doctype, reference_name, email, unsubscribe_me
 	return get_url(unsubscribe_method + "?" + get_signed_params(params))
 
 
-@frappe.whitelist(allow_guest=True)
-def unsubscribe(doctype, name, email):
+@frappe.whitelist(allow_guest=True)  # nosemgrep: guest-whitelisted-method
+def unsubscribe(doctype: str, name: str, email: str | None = None, token: str | None = None):
 	# unsubsribe from comments and communications
 	if not frappe.flags.in_test and not verify_request():
 		return
+
+	if token:
+		email = decrypt(token)
 
 	try:
 		frappe.get_doc(
@@ -146,7 +158,7 @@ def flush():
 	failed_email_queues = []
 	for row in email_queue_batch:
 		try:
-			email_queue: EmailQueue = frappe.get_doc("Email Queue", row.name)
+			email_queue: EmailQueue = frappe.get_doc("Email Queue", row.name, for_update=True)
 			email_queue.send()
 		except Exception:
 			frappe.get_doc("Email Queue", row.name).log_error()
@@ -177,3 +189,29 @@ def get_queue():
 		{"now": now_datetime()},
 		as_dict=True,
 	)
+
+
+def retry_sending_emails():
+	from frappe.email.doctype.email_queue.email_queue import get_email_retry_limit
+
+	emails_in_sending = frappe.get_all(
+		"Email Queue", filters={"status": "Sending"}, fields=["name", "modified"]
+	)
+	for e in emails_in_sending:
+		if now_datetime() - e["modified"] > timedelta(minutes=15):
+			update_fields = {}
+			email_queue = frappe.get_doc("Email Queue", e["name"])
+			sent_to_atleast_one_recipient = any(
+				rec.recipient for rec in email_queue.recipients if rec.is_mail_sent()
+			)
+			if email_queue.retry < get_email_retry_limit():
+				update_fields.update(
+					{
+						"status": "Partially Sent" if sent_to_atleast_one_recipient else "Not Sent",
+						"retry": email_queue.retry + 1,
+					}
+				)
+			else:
+				update_fields.update({"status": "Error"})
+				update_fields.update({"error": "Retry Limit Exceeded"})
+			email_queue.update_status(**update_fields, commit=True)

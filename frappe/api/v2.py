@@ -7,6 +7,7 @@ Note:
 	- None of the functions present here should be called from python code, their location and
 	  internal implementation can change without treating it as "breaking change".
 """
+
 import json
 from typing import Any
 
@@ -42,7 +43,7 @@ def handle_rpc_call(method: str, doctype: str | None = None):
 	try:
 		method = frappe.get_attr(method)
 	except Exception as e:
-		frappe.throw(_("Failed to get method {0} with {1}").format(method, e))
+		frappe.throw(_("Failed to get method {0} with {1}").format(method, str(e)))
 
 	is_whitelisted(method)
 	is_valid_http_method(method)
@@ -64,7 +65,7 @@ def read_doc(doctype: str, name: str):
 	doc = frappe.get_doc(doctype, name)
 	doc.check_permission("read")
 	doc.apply_fieldlevel_read_permissions()
-	return doc
+	return doc.as_dict()
 
 
 def document_list(doctype: str):
@@ -73,6 +74,7 @@ def document_list(doctype: str):
 
 	# set limit of records for frappe.get_list
 	frappe.form_dict.limit_page_length = frappe.form_dict.limit or 20
+	frappe.form_dict.limit_start = frappe.form_dict.start or 0
 	# evaluate frappe.get_list
 	return frappe.call(frappe.client.get_list, doctype, **frappe.form_dict)
 
@@ -88,9 +90,12 @@ def count(doctype: str) -> int:
 def create_doc(doctype: str):
 	data = frappe.form_dict
 	data.pop("doctype", None)
-	if (name := data.get("name")) and isinstance(name, str):
-		frappe.flags.api_name_set = True
-	return frappe.new_doc(doctype, **data).insert()
+	doc = frappe.new_doc(doctype, **data)
+
+	if (name := data.get("name")) and isinstance(name, str | int):
+		doc.flags.name_set = True
+
+	return doc.insert().copy_with_fieldlevel_read_permissions().as_dict()
 
 
 def copy_doc(doctype: str, name: str, ignore_no_copy: bool = True):
@@ -117,7 +122,7 @@ def update_doc(doctype: str, name: str):
 	if doc.get("parenttype"):
 		frappe.get_doc(doc.parenttype, doc.parent).save()
 
-	return doc
+	return doc.as_dict()
 
 
 def delete_doc(doctype: str, name: str):
@@ -143,7 +148,10 @@ def execute_doc_method(doctype: str, name: str, method: str | None = None):
 	doc.is_whitelisted(method)
 
 	doc.check_permission(PERMISSION_MAP[frappe.request.method])
-	return doc.run_method(method, **frappe.form_dict)
+	result = doc.run_method(method, **frappe.form_dict)
+	doc.apply_fieldlevel_read_permissions()
+	frappe.response.docs.append(doc.as_dict())
+	return result
 
 
 def run_doc_method(method: str, document: dict[str, Any] | str, kwargs=None):
@@ -163,6 +171,8 @@ def run_doc_method(method: str, document: dict[str, Any] | str, kwargs=None):
 		kwargs = {}
 
 	doc = frappe.get_doc(document)
+	if not doc.is_new() or doc.meta.issingle or frappe.db.exists(doc.doctype, doc.name):
+		frappe.has_permission(doc.doctype, PERMISSION_MAP[frappe.request.method], doc.name, throw=True)
 	doc._original_modified = doc.modified
 	doc.check_if_latest()
 

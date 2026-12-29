@@ -4,6 +4,7 @@
 import io
 import mimetypes
 import os
+import posixpath
 import re
 import shutil
 import zipfile
@@ -15,11 +16,22 @@ import frappe
 from frappe import _
 from frappe.database.schema import SPECIAL_CHAR_PATTERN
 from frappe.exceptions import DoesNotExistError
+from frappe.model.db_query import requires_owner_constraint
 from frappe.model.document import Document
-from frappe.permissions import SYSTEM_USER_ROLE, get_doctypes_with_read
-from frappe.utils import call_hook_method, cint, get_files_path, get_hook_method, get_url
+from frappe.permissions import SYSTEM_USER_ROLE, get_doctypes_with_read, get_role_permissions
+from frappe.utils import (
+	call_hook_method,
+	cint,
+	cstr,
+	get_files_path,
+	get_hook_method,
+	get_table_name,
+	get_url,
+)
 from frappe.utils.file_manager import is_safe_path
+from frappe.utils.html_utils import escape_html
 from frappe.utils.image import optimize_image, strip_exif_data
+from frappe.utils.pdf import pdf_contains_js
 
 from .exceptions import (
 	AttachmentLimitReached,
@@ -30,8 +42,8 @@ from .exceptions import (
 from .utils import *
 
 exclude_from_linked_with = True
-ImageFile.LOAD_TRUNCATED_IMAGES = True
-URL_PREFIXES = ("http://", "https://")
+ImageFile.LOAD_TRUNCATED_IMAGES = True  # nosemgrep
+URL_PREFIXES = ("http://", "https://", "/api/method/")
 
 
 class File(Document):
@@ -89,37 +101,104 @@ class File(Document):
 			self.name = frappe.generate_hash(length=10)
 
 	def before_insert(self):
+		# Ensure correct formatting and type
+		self.file_url = self.file_url or ""
+		if not self.file_url.startswith("s3://"):
+			self.file_url = unquote(self.file_url)
+		self.normalize_file_url()
+
 		self.set_folder_name()
 		self.set_is_private()
 		self.set_file_name()
 		self.validate_attachment_limit()
 		self.set_file_type()
 		self.validate_file_extension()
+		self.validate_private_file_access()
 
 		if self.is_folder:
+			if self.file_url:
+				frappe.throw(_("A folder cannot have a File URL"))
+			return
+
+		if self.file_url and self.file_url.startswith("s3://") and not self.content:
+			# Registered S3 references are validated above; do not rewrite their object.
+			self.generate_content_hash()
+			return
+
+		if self.flags.copy_from_existing_file:
+			# Preserve the normal insert lifecycle for hooks and validations, but skip
+			# reprocessing an existing blob that is already referenced by `file_url`.
+			if not self.file_url:
+				frappe.throw(
+					_("File URL is required when copying an existing attachment."),
+					exc=frappe.MandatoryError,
+				)
 			return
 
 		if self.is_remote_file:
+			# a remote file has no local blob to hash
+			self.content_hash = None
 			self.validate_remote_file()
 		else:
 			self.save_file(content=self.get_content())
 			self.flags.new_file = True
 			frappe.db.after_rollback.add(self.on_rollback)
 
-		self.validate_duplicate_entry()  # Hash is generated in save_file
+		if not self.is_remote_file:
+			self.validate_duplicate_entry()  # Hash is generated in save_file
 
 	def after_insert(self):
 		if not self.is_folder:
 			self.create_attachment_record()
 
+	def create_attachment_copy(
+		self,
+		attached_to_doctype: str,
+		attached_to_name: str,
+		attached_to_field: str | None = None,
+		ignore_permissions: bool = False,
+	):
+		"""Efficiently copy an attachment from one document to another by reusing `file_url`."""
+		if self.is_folder:
+			frappe.throw(_("Cannot attach a folder to a document"))
+
+		attachment = frappe.copy_doc(self)
+		attachment.update(
+			{
+				"attached_to_doctype": attached_to_doctype,
+				"attached_to_name": attached_to_name,
+				"attached_to_field": attached_to_field,
+			}
+		)
+		attachment.folder = None
+		attachment.flags.copy_from_existing_file = True
+		return attachment.insert(ignore_permissions=ignore_permissions)
+
+	def before_validate(self):
+		# here, not in validate(): a File subclass may skip super().validate()
+		self.validate_attachment_change()
+
 	def validate(self):
 		if self.is_folder:
+			if self.file_url:
+				frappe.throw(_("A folder cannot have a File URL"))
 			return
 
-		# Ensure correct formatting and type
-		self.file_url = unquote(self.file_url) if self.file_url else ""
+		if self.is_remote_file:
+			self.content_hash = None
 
 		self.validate_attachment_references()
+		if self.file_url and self.file_url.startswith("s3://"):
+			self.is_private = 1
+		self.enforce_public_file_restrictions()
+
+		# must run before handle_is_private_changed, which legitimately rewrites file_url
+		if not self.is_new() and self.has_value_changed("file_url"):
+			self.file_url = self.file_url or ""
+			if not self.file_url.startswith("s3://"):
+				self.file_url = unquote(self.file_url)
+			self.normalize_file_url()
+			self.validate_private_file_access()
 
 		# when dict is passed to get_doc for creation of new_doc, is_new returns None
 		# this case is handled inside handle_is_private_changed
@@ -129,8 +208,109 @@ class File(Document):
 		self.validate_file_path()
 		self.validate_file_url()
 		self.validate_file_on_disk()
-
 		self.file_size = frappe.form_dict.file_size or self.file_size
+
+	def validate_attachment_change(self):
+		"""Apply the stored row's permission and protection before its document or content changes."""
+		doc_before_save = self.get_doc_before_save()
+		if not doc_before_save or self.flags.ignore_permissions or frappe.flags.in_install:
+			return
+
+		is_moved = any(
+			cstr(self.get(fieldname)) != cstr(doc_before_save.get(fieldname))
+			for fieldname in ("attached_to_doctype", "attached_to_name")
+		)
+		if is_moved:
+			doc_before_save.check_permission("write")
+
+		if is_moved or self.has_value_changed("file_url"):
+			doc_before_save.validate_protected_file()
+
+	def enforce_public_file_restrictions(self):
+		if not self.is_private and frappe.get_system_settings(
+			"only_allow_system_managers_to_upload_public_files"
+		):
+			try:
+				frappe.only_for("System Manager")
+			except PermissionError:
+				frappe.throw(_("Only System Managers can make this file public."))
+
+	def normalize_file_url(self):
+		"""Collapse `.` and `//` segments in a local file URL; reject `..`.
+
+		The private-file access check matches `file_url` literally, but the path is
+		resolved on disk after normalization. Without this, `/private/files/./secret.pdf`
+		slips past the check as a new URL while still reading `secret.pdf` from disk.
+		Pinning every row to the canonical URL keeps the two views in step.
+		"""
+		if not self.file_url:
+			return
+
+		site_url = self.get_site_url_prefix()
+		url = self.file_url[len(site_url) :]
+		if not site_url and self.is_remote_file:
+			return
+
+		if ".." in url.split("/"):
+			frappe.throw(_("The File URL you've entered is incorrect"), title=_("Invalid File URL"))
+
+		for prefix in ("/private/files/", "/files/"):
+			if not url.startswith(prefix):
+				continue
+			name = posixpath.normpath("/" + url[len(prefix) :].lstrip("/")).lstrip("/")
+			if not name or name == ".":
+				frappe.throw(_("The File URL you've entered is incorrect"), title=_("Invalid File URL"))
+			self.file_url = site_url + prefix + name
+			return
+
+	def get_site_url_prefix(self) -> str:
+		"""This site's URL if file_url starts with it (it is stripped later), else an empty string."""
+		site_url = get_url()
+		return site_url if self.file_url.startswith(site_url + "/") else ""
+
+	def validate_private_file_access(self):
+		"""Validate that the user has permission to access an existing private file."""
+		if not self.file_url:
+			return
+
+		is_s3 = self.file_url.startswith("s3://")
+		filters = {"file_url": self.file_url[len(self.get_site_url_prefix()) :]}
+		if is_s3:
+			from frappe.utils.s3_file_handler import get_site_s3_location
+
+			get_site_s3_location(self.file_url)
+		else:
+			filters["is_private"] = 1
+		if not self.is_new():
+			filters["name"] = ["!=", self.name]
+
+		private_files = frappe.get_all("File", filters=filters, fields=["name", "owner"])
+		if not private_files:
+			# A raw S3 key must not be registered by an untrusted client.
+			# Built-in upload hooks set the URL after before_insert.
+			if is_s3 and not (
+				self.flags.ignore_permissions or frappe.session.user == "Administrator"
+				or "System Manager" in frappe.get_roles()
+			):
+				frappe.throw(_("S3 file reference is not accessible"), frappe.PermissionError)
+			return
+
+		user = frappe.session.user
+		if user == "Administrator":
+			return
+
+		# a file can be attached to multiple documents; access to any one of them is enough
+		for private_file in private_files:
+			if (not is_s3 or user != "Guest") and user == private_file.owner:
+				return
+
+			if has_permission(frappe.get_doc("File", private_file.name), "read", user=user):
+				return
+
+		frappe.throw(
+			_("You do not have permission to access this file"),
+			frappe.PermissionError,
+		)
 
 	def validate_attachment_references(self):
 		if not self.attached_to_doctype:
@@ -141,6 +321,13 @@ class File(Document):
 
 		if self.attached_to_field and SPECIAL_CHAR_PATTERN.search(self.attached_to_field):
 			frappe.throw(_("The fieldname you've specified in Attached To Field is invalid"))
+
+		if self.flags.ignore_permissions or frappe.flags.in_install:
+			return
+
+		from frappe.handler import check_write_permission
+
+		check_write_permission(self.attached_to_doctype, self.attached_to_name)
 
 	def after_rename(self, *args, **kwargs):
 		for successor in self.get_successors():
@@ -199,12 +386,21 @@ class File(Document):
 	def validate_file_path(self):
 		if self.is_remote_file:
 			return
-		
+
 		if self.file_url and self.file_url.startswith("s3://"):
+			from frappe.utils.s3_file_handler import get_site_s3_location
+
+			get_site_s3_location(self.file_url)
+			if self.file_name and os.path.sep in self.file_name:
+				frappe.throw(_("Invalid file name"))
 			return
 
+		if self.file_url and ".." in self.file_url.split("/"):
+			frappe.throw(_("The File URL you've entered is incorrect"), title=_("Invalid File URL"))
+
 		base_path = os.path.realpath(get_files_path(is_private=self.is_private))
-		if not os.path.realpath(self.get_full_path()).startswith(base_path):
+		file_path = os.path.realpath(self.get_full_path())
+		if os.path.commonpath((base_path, file_path)) != base_path:
 			frappe.throw(
 				_("The File URL you've entered is incorrect"),
 				title=_("Invalid File URL"),
@@ -214,7 +410,7 @@ class File(Document):
 		if self.is_remote_file or not self.file_url:
 			return
 
-		if not self.file_url.startswith(("/files/", "/private/files/", "http://", "https://", "s3://")):
+		if not self.file_url.startswith(("/files/", "/private/files/", "s3://")):
 			# Probably an invalid URL since it doesn't start with http either
 			frappe.throw(
 				_("URL must start with http://, https://, /files/, or s3://"),
@@ -222,6 +418,10 @@ class File(Document):
 			)
 
 	def handle_is_private_changed(self):
+		if self.file_url and self.file_url.startswith("s3://"):
+			if not self.is_private:
+				frappe.throw(_("S3 files must remain private"))
+			return
 		if self.is_remote_file:
 			return
 
@@ -274,13 +474,23 @@ class File(Document):
 		):
 			return
 
-		if frappe.get_meta(self.attached_to_doctype).issingle:
-			frappe.db.set_single_value(
-				self.attached_to_doctype,
-				self.attached_to_field,
-				self.file_url,
-			)
-		else:
+		parent_meta = frappe.get_meta(self.attached_to_doctype)
+
+		if parent_meta.issingle:
+			if (
+				parent_meta.has_field(self.attached_to_field)
+				and frappe.db.get_single_value(self.attached_to_doctype, self.attached_to_field)
+				== old_file_url
+			):
+				frappe.db.set_single_value(
+					self.attached_to_doctype,
+					self.attached_to_field,
+					self.file_url,
+				)
+		elif parent_meta.has_field(self.attached_to_field) and frappe.db.exists(
+			self.attached_to_doctype,
+			{"name": self.attached_to_name, self.attached_to_field: old_file_url},
+		):
 			frappe.db.set_value(
 				self.attached_to_doctype,
 				self.attached_to_name,
@@ -357,7 +567,7 @@ class File(Document):
 		"""Validates existence file"""
 		if self.file_url and self.file_url.startswith("s3://"):
 			return
-		
+
 		full_path = self.get_full_path()
 
 		if full_path.startswith(URL_PREFIXES):
@@ -368,15 +578,20 @@ class File(Document):
 
 	def validate_file_extension(self):
 		# Only validate uploaded files, not generated by code/integrations.
-		if not self.file_type or not frappe.request:
+		if self.is_folder or not frappe.request:
 			return
 
 		allowed_extensions = frappe.get_system_settings("allowed_file_extensions")
 		if not allowed_extensions:
 			return
 
-		if self.file_type not in allowed_extensions.splitlines():
-			frappe.throw(_("File type of {0} is not allowed").format(self.file_type), exc=FileTypeNotAllowed)
+		file_extension = os.path.splitext(self.file_name)[1].lstrip(".").upper()
+		if file_extension not in allowed_extensions.splitlines():
+			frappe.throw(_("File type of {0} is not allowed").format(file_extension), exc=FileTypeNotAllowed)
+
+	def check_content(self):
+		if self.file_type == "PDF" and self._content and pdf_contains_js(self._content):
+			frappe.throw(_("This PDF cannot be uploaded as it contains unsafe content."))
 
 	def validate_duplicate_entry(self):
 		if not self.flags.ignore_duplicate_entry_error and not self.is_folder:
@@ -414,25 +629,19 @@ class File(Document):
 				_("Fields `file_name` or `file_url` must be set for File"), exc=frappe.MandatoryError
 			)
 		elif not self.file_name and self.file_url:
-			self.file_name = self.file_url.split("/")[-1]
+			self.file_name = self.file_url.split("/")[-1].split("?")[0]
 		else:
 			self.file_name = re.sub(r"/", "", self.file_name)
 
 	def generate_content_hash(self):
 		if self.content_hash or not self.file_url or self.is_remote_file:
 			return
-		
+
 		# Handle S3 files
 		if self.file_url.startswith("s3://"):
-			try:
-				content = self._get_s3_content()
-				if isinstance(content, str):
-					content = content.encode()
-				self.content_hash = get_content_hash(content)
-			except Exception as e:
-				frappe.logger().error(f"Failed to generate content hash for S3 file {self.file_url}: {str(e)}")
+			self.content_hash = get_content_hash(self._get_s3_content())
 			return
-		
+
 		file_name = self.file_url.split("/")[-1]
 		try:
 			file_path = get_files_path(file_name, is_private=self.is_private)
@@ -500,6 +709,13 @@ class File(Document):
 			ref_doc = frappe.get_doc(self.attached_to_doctype, self.attached_to_name)
 		except DoesNotExistError:
 			return
+		except ImportError:
+			if (
+				frappe.db.exists("DocType", self.attached_to_doctype)
+				and frappe.get_meta(self.attached_to_doctype).protect_attached_files
+			):
+				raise
+			return
 
 		if ref_doc.docstatus == 0:
 			# If the document is not submitted yet, users can correct wrong attachments
@@ -513,7 +729,7 @@ class File(Document):
 			return
 
 		frappe.throw(
-			msg=_("This file is attached to a protected document and cannot be deleted."),
+			msg=_("This file is attached to a protected document and cannot be changed or deleted."),
 			title=_("Protected File"),
 		)
 
@@ -536,35 +752,75 @@ class File(Document):
 
 	def unzip(self) -> list["File"]:
 		"""Unzip current file and replace it by its children"""
+		from frappe.core.api.file import get_max_extract_members, get_max_extract_size
+
 		if not self.file_url.endswith(".zip"):
 			frappe.throw(_("{0} is not a zip file").format(self.file_name))
 
+		self.check_permission("read")
+
 		zip_path = self.get_full_path()
+		max_extracted_size = get_max_extract_size()
 
 		files = []
+		total_extracted_size = 0
 		with zipfile.ZipFile(zip_path) as z:
-			for file in z.filelist:
-				if file.is_dir() or file.filename.startswith("__MACOSX/"):
-					# skip directories and macos hidden directory
-					continue
+			# skip directories, macos hidden directory & hidden files
+			members = [
+				file
+				for file in z.filelist
+				if not (file.is_dir() or file.filename.startswith("__MACOSX/"))
+				and not os.path.basename(file.filename).startswith(".")
+			]
 
-				filename = os.path.basename(file.filename)
-				if filename.startswith("."):
-					# skip hidden files
-					continue
+			if len(members) > get_max_extract_members():
+				frappe.throw(
+					_("Zip file contains more than the maximum allowed {0} files").format(
+						get_max_extract_members()
+					)
+				)
 
-				file_doc = frappe.new_doc("File")
-				try:
-					file_doc.content = z.read(file.filename)
-				except zipfile.BadZipFile:
-					frappe.throw(_("{0} is a not a valid zip file").format(self.file_name))
-				file_doc.file_name = filename
-				file_doc.folder = self.folder
-				file_doc.is_private = self.is_private
-				file_doc.attached_to_doctype = self.attached_to_doctype
-				file_doc.attached_to_name = self.attached_to_name
-				file_doc.save()
-				files.append(file_doc)
+			# Reject on declared (central directory) sizes before reading any member,
+			# so a small, highly compressible archive can't force large reads/writes.
+			declared_total_size = sum(file.file_size for file in members)
+			if declared_total_size > max_extracted_size:
+				frappe.throw(
+					_("Zip file extracts to more than the maximum allowed size of {0} MB").format(
+						max_extracted_size // 1048576
+					)
+				)
+
+			try:
+				for file in members:
+					filename = os.path.basename(file.filename)
+
+					file_doc = frappe.new_doc("File")
+					try:
+						content = z.read(file.filename)
+					except zipfile.BadZipFile:
+						frappe.throw(_("{0} is a not a valid zip file").format(self.file_name))
+
+					total_extracted_size += len(content)
+					if total_extracted_size > max_extracted_size:
+						frappe.throw(
+							_("Zip file extracts to more than the maximum allowed size of {0} MB").format(
+								max_extracted_size // 1048576
+							)
+						)
+
+					file_doc.content = content
+					file_doc.file_name = filename
+					file_doc.folder = self.folder
+					file_doc.is_private = self.is_private
+					file_doc.attached_to_doctype = self.attached_to_doctype
+					file_doc.attached_to_name = self.attached_to_name
+					file_doc.save()
+					files.append(file_doc)
+			except Exception:
+				# roll back any children already persisted before the failure
+				for file_doc in files:
+					frappe.delete_doc("File", file_doc.name, ignore_permissions=True, force=True)
+				raise
 
 		frappe.delete_doc("File", self.name)
 		return files
@@ -572,13 +828,14 @@ class File(Document):
 	def exists_on_disk(self):
 		if self.file_url and self.file_url.startswith("s3://"):
 			return self._check_s3_file_exists()
-		
+
 		return os.path.exists(self.get_full_path())
 
 	def get_content(self) -> bytes:
 		if self.is_folder:
 			frappe.throw(_("Cannot get file contents of a Folder"))
 
+		self.validate_file_path()
 		if self.get("content"):
 			self._content = self.content
 			if self.decode:
@@ -592,7 +849,7 @@ class File(Document):
 
 		if self.file_url and self.file_url.startswith("s3://"):
 			return self._get_s3_content()
-		
+
 		file_path = self.get_full_path()
 
 		# read the file
@@ -606,87 +863,30 @@ class File(Document):
 				pass
 
 		return self._content
-	
+
 	def _get_s3_content(self) -> bytes:
-		"""Download file content from S3"""
+		from frappe.utils.s3_file_handler import get_site_s3_location, get_s3_client
+
+		bucket, key, config = get_site_s3_location(self.file_url)
 		try:
-			# Import S3 handler functions
-			from frappe.utils.s3_file_handler import get_s3_config, extract_bucket_and_key
-			import boto3
-			from botocore.exceptions import ClientError, NoCredentialsError
-			
-			s3_config = get_s3_config()
-			if not s3_config:
-				frappe.throw(_("S3 configuration not found"))
-			
-			# Extract bucket and key from S3 URL
-			bucket, key = extract_bucket_and_key(self.file_url)
-			
-			# Create S3 client
-			s3_client = boto3.client(
-				's3',
-				aws_access_key_id=s3_config['aws_access_key_id'],
-				aws_secret_access_key=s3_config['aws_secret_access_key'],
-				endpoint_url=s3_config.get('aws_s3_endpoint_url'),
-				region_name=s3_config.get('aws_default_region', 'ap-southeast-1')
-			)
-			
-			# Download file content
+			body = get_s3_client(config).get_object(Bucket=bucket, Key=key)["Body"]
 			try:
-				response = s3_client.get_object(Bucket=bucket, Key=key)
-				self._content = response['Body'].read()
-				
-				try:
-					# for plain text files
-					self._content = self._content.decode()
-				except UnicodeDecodeError:
-					# for .png, .jpg, etc - keep as bytes
-					pass
-					
-				return self._content
-			except ClientError as e:
-				if e.response['Error']['Code'] == 'NoSuchKey':
-					frappe.throw(_("File not found on S3: {0}").format(self.file_url))
-				else:
-					raise
-					
-		except NoCredentialsError:
-			frappe.throw(_("S3 credentials not configured properly"))
-		except Exception as e:
-			frappe.logger().error(f"Failed to download S3 file {self.file_url}: {str(e)}")
-			frappe.throw(_("Cannot download file from S3: {0}").format(str(e)))
+				self._content = body.read()
+			finally:
+				body.close()
+			return self._content
+		except Exception:
+			frappe.logger().exception("S3 file read failed")
+			frappe.throw(_("Cannot download file from S3"))
 
 	def _check_s3_file_exists(self) -> bool:
-		"""Check if file exists on S3"""
+		from frappe.utils.s3_file_handler import get_site_s3_location, get_s3_client
+
+		bucket, key, config = get_site_s3_location(self.file_url)
 		try:
-			from frappe.utils.s3_file_handler import get_s3_config, extract_bucket_and_key
-			import boto3
-			from botocore.exceptions import ClientError
-			
-			s3_config = get_s3_config()
-			if not s3_config:
-				return False
-			
-			bucket, key = extract_bucket_and_key(self.file_url)
-			
-			s3_client = boto3.client(
-				's3',
-				aws_access_key_id=s3_config['aws_access_key_id'],
-				aws_secret_access_key=s3_config['aws_secret_access_key'],
-				endpoint_url=s3_config.get('aws_s3_endpoint_url'),
-				region_name=s3_config.get('aws_default_region', 'ap-southeast-1')
-			)
-			
-			try:
-				s3_client.head_object(Bucket=bucket, Key=key)
-				return True
-			except ClientError as e:
-				if e.response['Error']['Code'] == '404':
-					return False
-				raise
-				
-		except Exception as e:
-			frappe.logger().error(f"Failed to check S3 file existence {self.file_url}: {str(e)}")
+			get_s3_client(config).head_object(Bucket=bucket, Key=key)
+			return True
+		except Exception:
 			return False
 
 	def get_full_path(self):
@@ -738,7 +938,7 @@ class File(Document):
 
 		if isinstance(self._content, str):
 			self._content = self._content.encode()
-
+		self.check_content()
 		with open(file_path, "wb+") as f:
 			f.write(self._content)
 			os.fsync(f.fileno())
@@ -786,7 +986,7 @@ class File(Document):
 		self.content_hash = get_content_hash(self._content)
 
 		# check if a file exists with the same content hash and is also in the same folder (public or private)
-		if not ignore_existing_file_check:
+		if not ignore_existing_file_check and not overwrite:
 			duplicate_file = frappe.get_value(
 				"File",
 				{"content_hash": self.content_hash, "is_private": self.is_private},
@@ -795,7 +995,7 @@ class File(Document):
 			)
 
 		if duplicate_file:
-			file_doc: "File" = frappe.get_cached_doc("File", duplicate_file.name)
+			file_doc: File = frappe.get_cached_doc("File", duplicate_file.name)
 			if file_doc.exists_on_disk():
 				if self.exists_on_disk():
 					if not self.file_url:
@@ -805,7 +1005,14 @@ class File(Document):
 				file_exists = True
 
 		if not file_exists:
-			if not overwrite:
+			# rewrite in place only the file this record alone points to; file_name can differ from file_url
+			in_place = (
+				overwrite
+				and self.file_url
+				and not frappe.db.exists("File", {"file_url": self.file_url, "name": ("!=", self.name)})
+			)
+			if not in_place:
+				self.flags.pop("original_content", None)
 				self.file_name = generate_file_name(
 					name=self.file_name,
 					suffix=self.content_hash[-6:],
@@ -815,6 +1022,11 @@ class File(Document):
 			write_file_method = get_hook_method("write_file")
 			if write_file_method:
 				return write_file_method(self)
+			if in_place:
+				if self.file_url.startswith("s3://"):
+					frappe.throw(_("S3 file overwrite requires a storage hook"))
+				self.write_file()
+				return {"file_name": self.file_name, "file_url": self.file_url}
 			return self.save_file_on_filesystem()
 
 	def save_file_on_filesystem(self):
@@ -840,16 +1052,15 @@ class File(Document):
 				msg += ".<br>" + _("You can increase the limit from System Settings.")
 			frappe.throw(msg, exc=MaxFileSizeReachedError)
 
-		# Kiểm tra site storage quota
-		try:
-			quota_check = frappe.call("frappe.api.storage.check_storage_quota", 
-									 required_size_bytes=file_size)
-			if not quota_check.get("allowed", True):
-				frappe.throw(_("Site storage quota exceeded: {0}").format(quota_check.get("message", "")), 
-						   exc=MaxFileSizeReachedError)
-		except Exception as e:
-			# Log error nhưng không block upload để tránh break existing functionality
-			frappe.log_error(f"Error checking site storage quota: {str(e)}")
+		# Keep quota failures outside exception handling so a denial is not swallowed.
+		from frappe.api.storage import check_storage_quota
+
+		quota = check_storage_quota(required_size_bytes=file_size)
+		if not quota.get("allowed", True):
+			frappe.throw(
+				_("Site storage quota exceeded: {0}").format(quota.get("message", "")),
+				exc=MaxFileSizeReachedError,
+			)
 
 		return file_size
 
@@ -862,11 +1073,13 @@ class File(Document):
 
 	def delete_file_from_filesystem(self, only_thumbnail=False):
 		"""Delete file, thumbnail from File document"""
-		if only_thumbnail:
-			delete_file(self.thumbnail_url)
-		else:
-			delete_file(self.file_url)
-			delete_file(self.thumbnail_url)
+		urls = [self.thumbnail_url] if only_thumbnail else [self.file_url, self.thumbnail_url]
+		for url in urls:
+			if url and url.startswith(("/files/", "/private/files/")):
+				delete_file(url)
+			elif url and url.startswith("s3://"):
+				# A configured storage app owns object deletion; never delete a local basename.
+				frappe.logger().warning("S3 file deletion requires a storage hook")
 
 	def is_downloadable(self):
 		return has_permission(self, "read")
@@ -878,7 +1091,7 @@ class File(Document):
 	def create_attachment_record(self):
 		icon = ' <i class="fa fa-lock text-warning"></i>' if self.is_private else ""
 		file_url = quote(frappe.safe_encode(self.file_url), safe="/:") if self.file_url else self.file_name
-		file_name = self.file_name or self.file_url
+		file_name = escape_html(self.file_name or self.file_url)
 
 		self.add_comment_in_reference_doc(
 			"Attachment",
@@ -895,12 +1108,26 @@ class File(Document):
 
 	def set_is_private(self):
 		if self.file_url:
-			self.is_private = cint(self.file_url.startswith("/private"))
+			self.is_private = cint(self.file_url.startswith(("/private/", "s3://")))
+
+	def validate_file_url_matches_record(self):
+		"""Ensure file_url actually resolves back to an existing File record with this name."""
+		if not self.file_url:
+			return
+
+		actual_file_url = frappe.db.get_value("File", self.name, "file_url") if self.name else None
+		if actual_file_url != self.file_url:
+			frappe.throw(_("The File URL does not belong to this File record"), frappe.PermissionError)
 
 	@frappe.whitelist()
 	def optimize_file(self):
+		frappe.has_permission(self.doctype, "write", self.name, throw=True)
 		if self.is_folder:
 			raise TypeError("Folders cannot be optimized")
+
+		self.validate_file_url_matches_record()
+		if self.file_url and self.file_url.startswith("s3://"):
+			frappe.throw(_("Image optimization is not supported for S3 files"))
 
 		content_type = mimetypes.guess_type(self.file_name)[0]
 		is_local_image = content_type.startswith("image/") and self.file_size > 0
@@ -918,6 +1145,10 @@ class File(Document):
 			content_type=content_type,
 		)
 
+		if original_content == optimized_content:
+			# optimization failed, don't resave it
+			return
+
 		self.save_file(content=optimized_content, overwrite=True)
 		self.save()
 
@@ -933,17 +1164,22 @@ class File(Document):
 
 	@staticmethod
 	def zip_files(files):
+		requested, added = set(), set()
 		zip_file = io.BytesIO()
 		zf = zipfile.ZipFile(zip_file, "w", zipfile.ZIP_DEFLATED)
 		for _file in files:
 			if isinstance(_file, str):
+				if _file in requested:
+					continue
+				requested.add(_file)
 				_file = frappe.get_doc("File", _file)
 			if not isinstance(_file, File):
 				continue
-			if _file.is_folder:
+			if _file.is_folder or _file.name in added:
 				continue
 			if not has_permission(_file, "read"):
 				continue
+			added.add(_file.name)
 			zf.writestr(_file.file_name, _file.get_content())
 		zf.close()
 		return zip_file.getvalue()
@@ -959,14 +1195,21 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 
 	if user == "Administrator":
 		return True
-
 	if ptype == "create":
 		return frappe.has_permission("File", "create", user=user, debug=debug)
 
-	if not doc.is_private and ptype in ("read", "select"):
+	if not doc.is_private and not (doc.file_url or "").startswith("s3://") and ptype in ("read", "select"):
 		return True
 
 	if user != "Guest" and doc.owner == user:
+		return True
+	if (
+		user != "Guest"
+		and ptype in ["read", "write", "share", "submit"]
+		and frappe.share.get_shared(
+			"File", filters=[["share_name", "=", doc.name]], rights=[ptype], user=user
+		)
+	):
 		return True
 
 	if doc.attached_to_doctype and doc.attached_to_name:
@@ -975,7 +1218,7 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 
 		try:
 			ref_doc = frappe.get_doc(attached_to_doctype, attached_to_name)
-		except ModuleNotFoundError:
+		except (ModuleNotFoundError, ImportError):
 			return False
 		except frappe.DoesNotExistError:
 			frappe.clear_last_message()
@@ -997,12 +1240,148 @@ def get_permission_query_conditions(user: str | None = None) -> str:
 	if SYSTEM_USER_ROLE not in frappe.get_roles(user):
 		return f""" `tabFile`.`owner` = {frappe.db.escape(user)} """
 
-	readable_doctypes = ", ".join(repr(dt) for dt in get_doctypes_with_read())
-	return f"""
-		(`tabFile`.`is_private` = 0)
-		OR (`tabFile`.`attached_to_doctype` IS NULL AND `tabFile`.`owner` = {frappe.db.escape(user)})
-		OR (`tabFile`.`attached_to_doctype` IN ({readable_doctypes}))
+	# Custom DocPerm rows can outlive their DocType, drop those
+	# before frappe.get_meta() below assumes the doctype still exists.
+	candidate_doctypes = get_doctypes_with_read(user)
+	existing_doctypes = set(
+		frappe.get_all("DocType", filters={"name": ["in", candidate_doctypes]}, pluck="name")
+	)
+	readable_doctypes = [dt for dt in candidate_doctypes if dt in existing_doctypes]
+
+	openly_readable_doctypes, owner_restricted_doctypes = _split_doctypes_by_owner_constraint(
+		readable_doctypes, user
+	)
+	# a doctype that requires an owner constraint is never additionally scoped by User
+	# Permissions here - same "if_owner takes priority, else check user permissions" rule
+	# used for normal list queries (see database/query.py::get_permission_conditions)
+	openly_readable_doctypes, user_perm_restricted_doctypes = _split_doctypes_by_user_permissions(
+		openly_readable_doctypes, user
+	)
+
+	conditions = [
+		"(`tabFile`.`is_private` = 0 AND COALESCE(`tabFile`.`file_url`, '') NOT LIKE 's3://%')",
+		f"(`tabFile`.`attached_to_doctype` IS NULL AND `tabFile`.`owner` = {frappe.db.escape(user)})",
+	]
+
+	if openly_readable_doctypes:
+		readable_doctypes = ", ".join(repr(dt) for dt in openly_readable_doctypes)
+		conditions.append(f"(`tabFile`.`attached_to_doctype` IN ({readable_doctypes}))")
+
+	# these doctypes only grant "read" to their owner (if_owner), so a File attached to one
+	# of them may only be listed if the requesting user owns the referenced document or it
+	# was individually shared with them.
+	for doctype in owner_restricted_doctypes:
+		table = get_table_name(doctype, wrap_in_backticks=True)
+		conditions.append(
+			_scoped_attachment_condition(doctype, user, f"{table}.`owner` = {frappe.db.escape(user)}")
+		)
+
+	# these doctypes grant unconditional role-level read, but this user is scoped by one or
+	# more User Permissions (e.g. restricted to a specific Company) - only list a file if the
+	# referenced record falls within that scope, or it was individually shared with them
+	for doctype, field_conditions in user_perm_restricted_doctypes.items():
+		conditions.append(_scoped_attachment_condition(doctype, user, " AND ".join(field_conditions)))
+
+	return "(" + " OR ".join(conditions) + ")"
+
+
+def _scoped_attachment_condition(doctype: str, user: str, exists_condition: str) -> str:
+	"""Build `(attached_to_doctype = X AND (EXISTS(...) OR individually shared))`."""
+	table = get_table_name(doctype, wrap_in_backticks=True)
+	shared_names = frappe.share.get_shared(doctype, user)
+	shared_condition = ""
+	if shared_names:
+		shared_list = ", ".join(frappe.db.escape(name, percent=False) for name in shared_names)
+		shared_condition = f" OR `tabFile`.`attached_to_name` IN ({shared_list})"
+
+	return f"""(`tabFile`.`attached_to_doctype` = {frappe.db.escape(doctype)}
+		AND (
+			EXISTS (
+				SELECT 1 FROM {table}
+				WHERE {table}.`name` = `tabFile`.`attached_to_name`
+				AND {exists_condition}
+			){shared_condition}
+		))"""
+
+
+def _split_doctypes_by_owner_constraint(doctypes, user):
+	"""Split doctypes into those the user can read unconditionally vs. only as owner ("if_owner").
+
+	Single doctypes have no per-record table (their fields live in `tabSingles`), so they can't
+	be scoped with a `SELECT ... FROM tab<Doctype>` check and are always treated as openly readable.
 	"""
+	openly_readable, owner_restricted = [], []
+	for doctype in doctypes:
+		if frappe.get_meta(doctype).issingle:
+			openly_readable.append(doctype)
+			continue
+		role_permissions = get_role_permissions(doctype, user=user)
+		if requires_owner_constraint(role_permissions):
+			owner_restricted.append(doctype)
+		else:
+			openly_readable.append(doctype)
+	return openly_readable, owner_restricted
+
+
+def _split_doctypes_by_user_permissions(doctypes, user):
+	"""Split doctypes into those unaffected by User Permissions vs. those scoped by them.
+
+	Mirrors the simplified, non-recursive semantics list queries already use for their own
+	doctype (db_query.py::add_user_permissions / database/query.py::get_user_permission_conditions)
+	- not the full has_user_permission() used for single-document checks, which additionally
+	does tree traversal and isn't expressible as a flat SQL condition.
+	"""
+	user_permissions = frappe.permissions.get_user_permissions(user)
+	if not user_permissions:
+		return doctypes, {}
+
+	strict_user_permissions = frappe.get_system_settings("apply_strict_user_permissions")
+
+	unrestricted, restricted = [], {}
+	for doctype in doctypes:
+		if frappe.get_meta(doctype).issingle:
+			unrestricted.append(doctype)
+			continue
+		field_conditions = _get_user_permission_field_conditions(
+			doctype, user_permissions, strict_user_permissions
+		)
+		if field_conditions:
+			restricted[doctype] = field_conditions
+		else:
+			unrestricted.append(doctype)
+	return unrestricted, restricted
+
+
+def _get_user_permission_field_conditions(doctype, user_permissions, strict_user_permissions) -> list[str]:
+	"""SQL conditions (to be AND'd) restricting `doctype` rows to those permitted by `user_permissions`."""
+	link_fields = [{"options": doctype, "fieldname": "name"}, *frappe.get_meta(doctype).get_link_fields()]
+	table = get_table_name(doctype, wrap_in_backticks=True)
+
+	conditions = []
+	for df in link_fields:
+		if df.get("ignore_user_permissions"):
+			continue
+
+		permitted = user_permissions.get(df.get("options"))
+		if not permitted:
+			continue
+
+		docs = [
+			p.get("doc")
+			for p in permitted
+			if not p.get("applicable_for") or p.get("applicable_for") == doctype
+		]
+		if not docs:
+			continue
+
+		field = f"{table}.`{df.get('fieldname')}`"
+		docs_list = ", ".join(frappe.db.escape(doc, percent=False) for doc in docs)
+		if strict_user_permissions:
+			conditions.append(f"{field} IN ({docs_list})")
+		else:
+			conditions.append(f"(ifnull({field}, '') = '' OR {field} IN ({docs_list}))")
+
+	return conditions
 
 
 # Note: kept at the end to not cause circular, partial imports & maintain backwards compatibility

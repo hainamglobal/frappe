@@ -54,6 +54,7 @@ no_value_fields = (
 	"Section Break",
 	"Column Break",
 	"Tab Break",
+	"Attachment Gallery",
 	"HTML",
 	"Table",
 	"Table MultiSelect",
@@ -68,6 +69,7 @@ display_fieldtypes = (
 	"Section Break",
 	"Column Break",
 	"Tab Break",
+	"Attachment Gallery",
 	"HTML",
 	"Button",
 	"Image",
@@ -77,7 +79,7 @@ display_fieldtypes = (
 
 numeric_fieldtypes = ("Currency", "Int", "Long Int", "Float", "Percent", "Check")
 
-data_field_options = ("Email", "Name", "Phone", "URL", "Barcode")
+data_field_options = ("Email", "Name", "Phone", "URL", "Barcode", "IBAN")
 
 default_fields = (
 	"doctype",
@@ -93,7 +95,7 @@ DEFAULT_FIELDS = frozenset(default_fields)
 
 child_table_fields = ("parent", "parentfield", "parenttype")
 
-optional_fields = ("_user_tags", "_comments", "_assign", "_liked_by", "_seen")
+optional_fields = ("_user_tags", "_assign", "_liked_by", "_seen")
 OPTIONAL_FIELDS = frozenset(optional_fields)
 
 table_fields = ("Table", "Table MultiSelect")
@@ -151,7 +153,6 @@ std_fields = [
 	},
 	{"fieldname": "_user_tags", "fieldtype": "Data", "label": "Tags"},
 	{"fieldname": "_liked_by", "fieldtype": "Data", "label": "Liked By"},
-	{"fieldname": "_comments", "fieldtype": "Text", "label": "Comments"},
 	{"fieldname": "_assign", "fieldtype": "Text", "label": "Assigned To"},
 	{"fieldname": "docstatus", "fieldtype": "Int", "label": "Document Status"},
 ]
@@ -194,7 +195,7 @@ def delete_fields(args_dict, delete=0):
 			)
 		else:
 			existing_fields = frappe.db.describe(dt)
-			existing_fields = existing_fields and [e[0] for e in existing_fields] or []
+			existing_fields = (existing_fields and [e[0] for e in existing_fields]) or []
 			fields_need_to_delete = set(fields) & set(existing_fields)
 			if not fields_need_to_delete:
 				continue
@@ -203,8 +204,8 @@ def delete_fields(args_dict, delete=0):
 				# mariadb implicitly commits before DDL, make it explicit
 				frappe.db.commit()
 
-			query = "ALTER TABLE `tab%s` " % dt + ", ".join(
-				"DROP COLUMN `%s`" % f for f in fields_need_to_delete
+			query = "ALTER TABLE `tab{}` ".format(dt) + ", ".join(
+				"DROP COLUMN `{}`".format(f) for f in fields_need_to_delete
 			)
 			frappe.db.sql(query)
 
@@ -224,7 +225,7 @@ def get_permitted_fields(
 	meta = frappe.get_meta(doctype)
 	valid_columns = meta.get_valid_columns()
 
-	if doctype in CORE_DOCTYPES:
+	if doctype in CORE_DOCTYPES and doctype != "User":
 		return valid_columns
 
 	# DocType has only fields of type Table (Table, Table MultiSelect)
@@ -242,7 +243,11 @@ def get_permitted_fields(
 	)
 
 	if permission_type == "select":
-		return permitted_fields
+		select_fields = [*meta.default_fields, *permitted_fields]
+		# the User list needs this to show the status; at permlevel 0 it can already be filtered on
+		if doctype == "User" and meta.get_field("enabled").permlevel == 0:
+			select_fields.append("enabled")
+		return select_fields
 
 	valid_columns = set(valid_columns)
 	result = [

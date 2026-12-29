@@ -3,6 +3,8 @@
 
 from collections.abc import Iterable
 from datetime import timedelta
+from functools import cached_property, lru_cache
+from typing import Any
 
 import frappe
 import frappe.defaults
@@ -11,17 +13,16 @@ import frappe.share
 from frappe import STANDARD_USERS, _, msgprint, throw
 from frappe.apps import get_default_path
 from frappe.auth import MAX_PASSWORD_SIZE
-from frappe.core.doctype.user_type.user_type import (
-	user_linked_with_permission_on_doctype,
-)
+from frappe.core.doctype.user_type.user_type import user_linked_with_permission_on_doctype
 from frappe.desk.doctype.notification_settings.notification_settings import (
 	create_notification_settings,
 	toggle_notifications,
 )
 from frappe.desk.notifications import clear_notifications
 from frappe.model.document import Document
-from frappe.query_builder import DocType
+from frappe.query_builder import DocType, Table
 from frappe.rate_limiter import rate_limit
+from frappe.sessions import clear_sessions
 from frappe.utils import (
 	cint,
 	escape_html,
@@ -29,10 +30,10 @@ from frappe.utils import (
 	format_datetime,
 	get_formatted_email,
 	get_system_timezone,
-	has_gravatar,
 	now_datetime,
 	today,
 )
+from frappe.utils.background_jobs import get_queue, get_queue_args, get_running_jobs_in_queue
 from frappe.utils.data import sha256_hash
 from frappe.utils.deprecations import deprecated
 from frappe.utils.html_utils import sanitize_html
@@ -40,6 +41,7 @@ from frappe.utils.password import check_password, get_password_reset_limit
 from frappe.utils.password import update_password as _update_password
 from frappe.utils.user import get_system_managers
 from frappe.website.utils import get_home_page, is_signup_disabled
+from frappe.www.login import sanitize_redirect
 
 desk_properties = (
 	"search_bar",
@@ -48,6 +50,7 @@ desk_properties = (
 	"bulk_actions",
 	"view_switcher",
 	"form_sidebar",
+	"form_navigation_buttons",
 	"timeline",
 	"dashboard",
 )
@@ -64,9 +67,7 @@ class User(Document):
 		from frappe.core.doctype.defaultvalue.defaultvalue import DefaultValue
 		from frappe.core.doctype.has_role.has_role import HasRole
 		from frappe.core.doctype.user_email.user_email import UserEmail
-		from frappe.core.doctype.user_social_login.user_social_login import (
-			UserSocialLogin,
-		)
+		from frappe.core.doctype.user_social_login.user_social_login import UserSocialLogin
 		from frappe.types import DF
 
 		allowed_in_mentions: DF.Check
@@ -94,6 +95,7 @@ class User(Document):
 		follow_created_documents: DF.Check
 		follow_liked_documents: DF.Check
 		follow_shared_documents: DF.Check
+		form_navigation_buttons: DF.Check
 		form_sidebar: DF.Check
 		full_name: DF.Data | None
 		gender: DF.Link | None
@@ -157,10 +159,7 @@ class User(Document):
 	def onload(self):
 		from frappe.config import get_modules_from_all_apps
 
-		self.set_onload(
-			"all_modules",
-			sorted(m.get("module_name") for m in get_modules_from_all_apps()),
-		)
+		self.set_onload("all_modules", sorted(m.get("module_name") for m in get_modules_from_all_apps()))
 
 	def before_insert(self):
 		self.flags.in_insert = True
@@ -172,8 +171,8 @@ class User(Document):
 		frappe.cache.delete_key("enabled_users")
 
 	def validate(self):
-		# clear new password
-		self.__new_password = self.new_password
+		if self.new_password:
+			self.__new_password = self.new_password
 		self.new_password = ""
 
 		if not frappe.flags.in_test:
@@ -198,14 +197,16 @@ class User(Document):
 		self.validate_allowed_modules()
 		self.validate_user_image()
 		self.set_time_zone()
+		if self.restrict_ip and self.has_value_changed("restrict_ip"):
+			self.validate_ip_addr()
 
 		if self.language == "Loading...":
 			self.language = None
 
-		if (self.name not in ["Administrator", "Guest"]) and (
-			not self.get_social_login_userid("frappe")
-		):
-			self.set_social_login_userid("frappe", frappe.generate_hash(length=39))
+		if self.default_app and self.default_app not in frappe.get_installed_apps():
+			self.default_app = ""
+
+		self.set_frappe_social_login_userid()
 
 	def populate_role_profile_roles(self):
 		if self.role_profile_name:
@@ -235,6 +236,7 @@ class User(Document):
 		frappe.clear_cache(user=self.name)
 		now = frappe.flags.in_test or frappe.flags.in_install
 		self.send_password_notification(self.__new_password)
+		self.__new_password = None
 		frappe.enqueue(
 			"frappe.core.doctype.user.user.create_contact",
 			user=self,
@@ -243,37 +245,27 @@ class User(Document):
 			enqueue_after_commit=True,
 		)
 
-		if self.name not in STANDARD_USERS and not self.user_image:
-			frappe.enqueue(
-				"frappe.core.doctype.user.user.update_gravatar",
-				name=self.name,
-				now=now,
-				enqueue_after_commit=True,
-			)
-
 		# Set user selected timezone
 		if self.time_zone:
 			frappe.defaults.set_default("time_zone", self.time_zone, self.name)
 
-		if self.has_value_changed("enabled") and cint(self.enabled):
+		if (
+			self.has_value_changed("enabled")
+			and cint(self.enabled)
+			and frappe.db.exists("DocType", "Officer")
+		):
 			officer = frappe.db.get_value("Officer", {"user": self.name}, "name")
 			if officer:
-				frappe.db.set_value(
-					"Officer",
-					officer,
-					{
-						"status": 1,
-						"disable_type": None,
-					},
-				)
+				frappe.db.set_value("Officer", officer, {"status": 1, "disable_type": None})
 
 		if self.has_value_changed("enabled"):
 			frappe.cache.delete_key("users_for_mentions")
 			frappe.cache.delete_key("enabled_users")
-		elif self.has_value_changed("allow_in_mentions") or self.has_value_changed(
-			"user_type"
-		):
+		elif self.has_value_changed("allowed_in_mentions") or self.has_value_changed("user_type"):
 			frappe.cache.delete_key("users_for_mentions")
+
+		if self.has_value_changed("user_type"):
+			clear_sessions(user=self.name, force=True)
 
 	def has_website_permission(self, ptype, user, verbose=False):
 		"""Returns true if current user is the session user"""
@@ -282,10 +274,10 @@ class User(Document):
 	def clean_name(self):
 		for field in ("first_name", "middle_name", "last_name"):
 			if field_value := self.get(field):
-				self.set(field, sanitize_html(field_value, always_sanitize=True))
+				self.set(field, sanitize_html(field_value, always_sanitize=True, disallowed_tags="*"))
 
 	def set_full_name(self):
-		self.full_name = " ".join(filter(None, [self.first_name, self.last_name]))
+		self.full_name = " ".join(p for p in [self.first_name, self.middle_name, self.last_name] if p)
 
 	def check_enable_disable(self):
 		# do not allow disabling administrator/guest
@@ -297,23 +289,31 @@ class User(Document):
 			frappe.local.login_manager.logout(user=self.name)
 
 		# toggle notifications based on the user's status
-		toggle_notifications(self.name, enable=cint(self.enabled))
+		toggle_notifications(self.name, enable=cint(self.enabled), ignore_permissions=True)
 
-	def email_new_password(self, new_password=None):
+	def set_new_password(self, new_password=None):
+		"""Set New Password for user"""
 		if new_password and not self.flags.in_insert:
-			_update_password(
-				user=self.name,
-				pwd=new_password,
-				logout_all_sessions=self.logout_all_sessions,
+			_update_password(user=self.name, pwd=new_password, logout_all_sessions=self.logout_all_sessions)
+			outgoing_email_exists = frappe.db.exists(
+				"Email Account", {"default_outgoing": 1, "awaiting_password": 0}
 			)
+			if outgoing_email_exists:
+				email_message = _(
+					"Your password has been changed and you might have been logged out of all systems.<br>Please contact the Administrator for further assistance."
+				)
+				user_email = frappe.db.get_value("User", self.name, "email")
+				frappe.sendmail(
+					recipients=[user_email],
+					subject=_("Security Alert: Your password has been changed."),
+					content=email_message,
+				)
 
 	def set_system_user(self):
 		"""For the standard users like admin and guest, the user type is fixed."""
 		user_type_mapper = {"Administrator": "System User", "Guest": "Website User"}
 
-		if self.user_type and not frappe.get_cached_value(
-			"User Type", self.user_type, "is_standard"
-		):
+		if self.user_type and not frappe.get_cached_value("User Type", self.user_type, "is_standard"):
 			if user_type_mapper.get(self.name):
 				self.user_type = user_type_mapper.get(self.name)
 			else:
@@ -332,10 +332,7 @@ class User(Document):
 				self.append("roles", {"role": user_type_doc.role})
 
 				frappe.msgprint(
-					_("Role has been set as per the user type {0}").format(
-						self.user_type
-					),
-					alert=True,
+					_("Role has been set as per the user type {0}").format(self.user_type), alert=True
 				)
 
 		user_type_doc.update_modules_in_user(self)
@@ -348,10 +345,7 @@ class User(Document):
 		role_table = DocType("Role")
 		return frappe.db.count(
 			role_table,
-			(
-				(role_table.desk_access == 1)
-				& (role_table.name.isin([d.role for d in self.roles]))
-			),
+			((role_table.desk_access == 1) & (role_table.name.isin([d.role for d in self.roles]))),
 		)
 
 	def share_with_self(self):
@@ -359,56 +353,37 @@ class User(Document):
 			return
 
 		frappe.share.add_docshare(
-			self.doctype,
-			self.name,
-			self.name,
-			write=1,
-			share=1,
-			flags={"ignore_share_permission": True},
+			self.doctype, self.name, self.name, write=1, share=1, flags={"ignore_share_permission": True}
 		)
-
-	def validate_share(self, docshare):
-		pass
-
-	# if docshare.user == self.name:
-	# 	if self.user_type=="System User":
-	# 		if docshare.share != 1:
-	# 			frappe.throw(_("Sorry! User should have complete access to their own record."))
-	# 	else:
-	# 		frappe.throw(_("Sorry! Sharing with Website User is prohibited."))
 
 	def send_password_notification(self, new_password):
 		try:
 			if self.flags.in_insert:
-				if self.name not in STANDARD_USERS:
-					if new_password:
-						# new password given, no email required
-						_update_password(
-							user=self.name,
-							pwd=new_password,
-							logout_all_sessions=self.logout_all_sessions,
-						)
+				if self.name in STANDARD_USERS:
+					return
+				if new_password:
+					# new password given, no email required
+					_update_password(
+						user=self.name, pwd=new_password, logout_all_sessions=self.logout_all_sessions
+					)
 
-					if (
-						not self.flags.no_welcome_mail
-						and cint(self.send_welcome_email)
-						and not self.flags.email_sent
-					):
-						self.send_welcome_mail_to_user()
-						self.flags.email_sent = 1
-						if frappe.session.user != "Guest":
-							msgprint(_("Welcome email sent"))
-						return
+				if (
+					not self.flags.no_welcome_mail
+					and cint(self.send_welcome_email)
+					and not self.flags.email_sent
+				):
+					self.send_welcome_mail_to_user()
+					self.flags.email_sent = 1
+					if frappe.session.user != "Guest":
+						msgprint(_("Welcome email sent"))
+					return
 			else:
-				self.email_new_password(new_password)
+				self.set_new_password(new_password)
 
 		except frappe.OutgoingEmailError:
 			frappe.clear_last_message()
 			frappe.msgprint(
-				_(
-					"Please setup default outgoing Email Account from Settings > Email Account"
-				),
-				alert=True,
+				_("Please setup default outgoing Email Account from Settings > Email Account"), alert=True
 			)
 			# email server not set, don't send email
 			self.log_error("Unable to send new password notification")
@@ -417,7 +392,7 @@ class User(Document):
 	def validate_reset_password(self):
 		pass
 
-	def reset_password(self, send_email=False, password_expired=False):
+	def _reset_password(self, send_email=False, password_expired=False):
 		from frappe.utils import get_url
 
 		key = frappe.generate_hash()
@@ -425,9 +400,10 @@ class User(Document):
 		self.db_set("reset_password_key", hashed_key)
 		self.db_set("last_reset_password_key_generated_on", now_datetime())
 
-		url = "/reset-password/step2?key=" + key
+		reset_path = "/reset-password/step2" if "mtp" in frappe.get_installed_apps() else "/update-password"
+		url = reset_path + "?key=" + key
 		if password_expired:
-			url = "/reset-password/step2?key=" + key + "&password_expired=true"
+			url += "&password_expired=true"
 
 		link = get_url(url, allow_header_override=False)
 		if send_email:
@@ -437,16 +413,10 @@ class User(Document):
 
 	def get_fullname(self):
 		"""get first_name space last_name"""
-		return (
-			(self.first_name or "")
-			+ (self.first_name and " " or "")
-			+ (self.last_name or "")
-		)
+		return (self.first_name or "") + ((self.first_name and " ") or "") + (self.last_name or "")
 
 	def password_reset_mail(self, link):
-		reset_password_template = frappe.db.get_system_setting(
-			"reset_password_template"
-		)
+		reset_password_template = frappe.db.get_system_setting("reset_password_template")
 
 		self.send_login_mail(
 			_("Password Reset"),
@@ -459,15 +429,13 @@ class User(Document):
 	def send_welcome_mail_to_user(self):
 		from frappe.utils import get_url
 
-		link = self.reset_password()
+		link = self._reset_password()
 		subject = None
 		method = frappe.get_hooks("welcome_email")
 		if method:
 			subject = frappe.get_attr(method[-1])()
 		if not subject:
-			site_name = frappe.db.get_default("site_name") or frappe.get_conf().get(
-				"site_name"
-			)
+			site_name = frappe.db.get_default("site_name") or frappe.get_conf().get("site_name")
 			if site_name:
 				subject = _("Welcome to {0}").format(site_name)
 			else:
@@ -485,9 +453,7 @@ class User(Document):
 			custom_template=welcome_email_template,
 		)
 
-	def send_login_mail(
-		self, subject, template, add_args, now=None, custom_template=None
-	):
+	def send_login_mail(self, subject, template, add_args, now=None, custom_template=None):
 		"""send mail with login details"""
 		from frappe.utils import get_url
 		from frappe.utils.user import get_user_fullname
@@ -505,66 +471,41 @@ class User(Document):
 		}
 
 		args.update(add_args)
+		args["last_name"] = self.last_name or ""
+		if "mtp" in frappe.get_installed_apps() and template == "new_user" and subject == _("Complete Registration"):
+			args["link"] = args.get("link", "").replace(
+				"/reset-password/step2", "/registration-completed", 1
+			)
+			now = True
 
 		sender = (
-			frappe.session.user not in STANDARD_USERS
-			and get_formatted_email(frappe.session.user)
-			or None
-		)
-		content = None
-		if custom_template:
-			from frappe.email.doctype.email_template.email_template import (
-				get_email_template,
-			)
+			frappe.session.user not in STANDARD_USERS and get_formatted_email(frappe.session.user)
+		) or None
 
-			email_template = get_email_template(custom_template, args)
+		if custom_template:
+			email_template = frappe.get_doc("Email Template", custom_template).get_formatted_email(args)
 			subject = email_template.get("subject")
 			content = email_template.get("message")
 
-		_fn = args.get("first_name", "")
-		_ln = (" " + self.last_name) if self.last_name else ""
-		_user = args.get("user", self.name)
-		_by = args.get("created_by", "Administrator")
-		_link = args.get("link", "")
-		_url = args.get("site_url", get_url())
-
-		if subject == "Complete Registration":
-			_link = _link.replace("/reset-password/step2", "/registration-completed")
-			frappe.sendmail(
-				recipients=self.email,
-				subject=subject,
-				content=content or (
-					f"<p>{_('Xin chào')} {_fn}{_ln},</p>"
-					f"<p>{_('Cảm ơn bạn đã Đăng ký sử dụng nextGRP.')}</p>"
-					f"<p>{_('Một tài khoản mới đã được tạo cho bạn tại')} <a href='{_url}'>{_url}</a>.</p>"
-					f"<p>{_('ID đăng nhập của bạn là')}: <b>{_user}</b></p>"
-					f"<p>{_('Nhấp vào liên kết bên dưới để hoàn tất đăng ký và đặt lại mật khẩu.')}</p>"
-					f'<p style="margin: 15px 0px;"><a href="{_link}" rel="nofollow" class="btn btn-primary">{_("Hoàn tất đăng ký")}</a></p>'
-					+ (
-						f'<br><p style="margin-top:15px">{_("Cảm ơn")},<br>{_by}</p>' if _by != "Administrator" else "")
-					+ f"<br><p>{_('Bạn cũng có thể sao chép và dán liên kết sau vào trình duyệt của mình')}<br><a href='{_link}'>{_link}</a></p>"
-				),
-				delayed=False,
-				now=True,
-				retry=3,
-			)
-		else:
-			frappe.sendmail(
-				recipients=self.email,
-				sender=sender,
-				subject=subject,
-				template=template if not custom_template else None,
-				content=content if custom_template else None,
-				args=args,
-				header=[subject, "green"],
-				delayed=(not now) if now is not None else self.flags.delay_emails,
-				retry=3,
-			)
+		return frappe.sendmail(
+			recipients=self.email,
+			sender=sender,
+			subject=subject,
+			template=template if not custom_template else None,
+			content=content if custom_template else None,
+			args=args,
+			header=[subject, "green"],
+			delayed=(not now) if now is not None else self.flags.delay_emails,
+			retry=3,
+			redact_message_after_send=True,
+		)
 
 	def on_trash(self):
 		frappe.clear_cache(user=self.name)
 		if self.name in STANDARD_USERS:
 			throw(_("User {0} cannot be deleted").format(self.name))
+
+		self.validate_no_pending_owner_sweep(self.name)
 
 		# disable the user and log him/her out
 		self.enabled = 0
@@ -598,14 +539,12 @@ class User(Document):
 		)
 		# unlink contact
 		table = DocType("Contact")
-		frappe.qb.update(table).where(table.user == self.name).set(
-			table.user, None
-		).run()
+		frappe.qb.update(table).where(table.user == self.name).set(table.user, None).run()
 
 		# delete notification settings
 		frappe.delete_doc("Notification Settings", self.name, ignore_permissions=True)
 
-		if self.get("allow_in_mentions"):
+		if self.get("allowed_in_mentions"):
 			frappe.cache.delete_key("users_for_mentions")
 
 		frappe.cache.delete_key("enabled_users")
@@ -627,9 +566,7 @@ class User(Document):
 		frappe.db.delete("List Filter", {"for_user": self.name})
 
 		# Remove user from Note's Seen By table
-		seen_notes = frappe.get_all(
-			"Note", filters=[["Note Seen By", "user", "=", self.name]], pluck="name"
-		)
+		seen_notes = frappe.get_all("Note", filters=[["Note Seen By", "user", "=", self.name]], pluck="name")
 		for note_id in seen_notes:
 			note = frappe.get_doc("Note", note_id)
 			for row in note.seen_by:
@@ -637,12 +574,17 @@ class User(Document):
 					note.remove(row)
 			note.save(ignore_permissions=True)
 
+		# Unlink user from all of its invitation docs
+		invites = frappe.db.get_all("User Invitation", filters={"email": self.name}, pluck="name")
+		for invite in invites:
+			invite_doc = frappe.get_doc("User Invitation", invite)
+			invite_doc.user = None
+			invite_doc.save(ignore_permissions=True)
+
 	def before_rename(self, old_name, new_name, merge=False):
 		# if merging, delete the old user notification settings
 		if merge:
-			frappe.delete_doc(
-				"Notification Settings", old_name, ignore_permissions=True
-			)
+			frappe.delete_doc("Notification Settings", old_name, ignore_permissions=True)
 
 		frappe.clear_cache(user=old_name)
 		self.validate_rename(old_name, new_name)
@@ -652,7 +594,25 @@ class User(Document):
 		if old_name in STANDARD_USERS:
 			throw(_("User {0} cannot be renamed").format(self.name))
 
+		self.validate_no_pending_owner_sweep(old_name, new_name)
 		self.validate_email_type(new_name)
+
+	def validate_no_pending_owner_sweep(self, *names):
+		queue = get_queue("long")
+		pending_names = {
+			job.kwargs["kwargs"].get(key)
+			for job in queue.jobs + get_running_jobs_in_queue(queue)
+			if get_queue_args(job).get("site") == frappe.local.site
+			and job.kwargs.get("method") == "frappe.core.doctype.user.user.rewrite_owner_fields"
+			for key in ("old_name", "new_name")
+		}
+		for name in names:
+			if name in pending_names:
+				throw(
+					_(
+						"A pending rename involving {0} is still being applied. Please try again later."
+					).format(frappe.bold(name))
+				)
 
 	def validate_email_type(self, email):
 		from frappe.utils import validate_email_address
@@ -660,33 +620,25 @@ class User(Document):
 		validate_email_address(email.strip(), True)
 
 	def after_rename(self, old_name, new_name, merge=False):
-		tables = frappe.db.get_tables()
-		for tab in tables:
-			desc = frappe.db.get_table_columns_description(tab)
-			has_fields = [
-				d.get("name") for d in desc if d.get("name") in ["owner", "modified_by"]
-			]
-			for field in has_fields:
-				frappe.db.sql(
-					"""UPDATE `{}`
-					SET `{}` = {}
-					WHERE `{}` = {}""".format(
-						tab, field, "%s", field, "%s"
-					),
-					(new_name, old_name),
-				)
+		if not frappe.flags.in_personal_data_deletion:
+			frappe.enqueue(
+				"frappe.core.doctype.user.user.rewrite_owner_fields",
+				old_name=old_name,
+				new_name=new_name,
+				commit=True,
+				queue="long",
+				timeout=36000,
+				enqueue_after_commit=True,
+			)
 
 		if frappe.db.exists("Notification Settings", old_name):
-			frappe.rename_doc(
-				"Notification Settings",
-				old_name,
-				new_name,
-				force=True,
-				show_alert=False,
-			)
+			frappe.rename_doc("Notification Settings", old_name, new_name, force=True, show_alert=False)
 
 		# set email
 		frappe.db.set_value("User", new_name, "email", new_name)
+
+		clear_sessions(user=old_name, force=True)
+		clear_sessions(user=new_name, force=True)
 
 	def append_roles(self, *roles):
 		"""Add roles to user"""
@@ -714,9 +666,7 @@ class User(Document):
 			self.set("roles", list({d for d in self.get("roles") if d.role == "Guest"}))
 
 	def remove_disabled_roles(self):
-		disabled_roles = [
-			d.name for d in frappe.get_all("Role", filters={"disabled": 1})
-		]
+		disabled_roles = [d.name for d in frappe.get_all("Role", filters={"disabled": 1})]
 		for role in list(self.get("roles")):
 			if role.role in disabled_roles:
 				self.get("roles").remove(role)
@@ -731,7 +681,8 @@ class User(Document):
 
 	def validate_username(self):
 		if not self.username and self.is_new() and self.first_name:
-			self.username = frappe.scrub(self.first_name)
+			self.username = self.free_username(frappe.scrub(self.first_name))
+			self.flags.username_from_first_name = True
 
 		if not self.username:
 			return
@@ -746,25 +697,47 @@ class User(Document):
 
 			self.username = ""
 
+	def free_username(self, base):
+		if not self.username_exists(base):
+			return base
+
+		prefix = f"{base}-"
+		pattern = prefix.replace("\\", "_") + "%"
+		taken = frappe.get_all("User", filters={"username": ("like", pattern)}, pluck="username")
+		numbers = (username.rpartition("-")[2] for username in taken)
+		return f"{prefix}{max((int(n) for n in numbers if n.isdecimal()), default=0) + 1}"
+
+	def db_insert(self, ignore_if_duplicate=False):
+		if not self.flags.username_from_first_name:
+			return super().db_insert(ignore_if_duplicate=ignore_if_duplicate)
+
+		for attempt in range(5):
+			messages = len(frappe.message_log)
+			frappe.db.savepoint("user_username")
+			try:
+				super().db_insert(ignore_if_duplicate=ignore_if_duplicate)
+			except frappe.UniqueValidationError as e:
+				if attempt == 4 or "username" not in str(e.args[-1]):
+					raise
+				frappe.db.rollback(save_point="user_username")
+				del frappe.message_log[messages:]
+				base, sep, number = self.username.rpartition("-")
+				self.username = f"{base}-{int(number) + 1}" if sep else f"{self.username}-1"
+			else:
+				frappe.db.release_savepoint("user_username")
+				return
+
 	def password_strength_test(self):
 		"""test password strength"""
 		if self.flags.ignore_password_policy:
 			return
 
 		if self.__new_password:
-			user_data = (
-				self.first_name,
-				self.middle_name,
-				self.last_name,
-				self.email,
-				self.birth_date,
-			)
+			user_data = (self.first_name, self.middle_name, self.last_name, self.email, self.birth_date)
 			result = test_password_strength(self.__new_password, user_data=user_data)
 			feedback = result.get("feedback", None)
 
-			if feedback and not feedback.get(
-				"password_policy_validation_passed", False
-			):
+			if feedback and not feedback.get("password_policy_validation_passed", False):
 				handle_password_test_fail(feedback)
 
 	def suggest_username(self):
@@ -779,9 +752,7 @@ class User(Document):
 
 		if not username:
 			# @firstname_last_name
-			username = _check_suggestion(
-				frappe.scrub("{} {}".format(self.first_name, self.last_name or ""))
-			)
+			username = _check_suggestion(frappe.scrub("{} {}".format(self.first_name, self.last_name or "")))
 
 		if username:
 			frappe.msgprint(_("Suggested Username: {0}").format(username))
@@ -789,9 +760,7 @@ class User(Document):
 		return username
 
 	def username_exists(self, username=None):
-		return frappe.db.get_value(
-			"User", {"username": username or self.username, "name": ("!=", self.name)}
-		)
+		return frappe.db.get_value("User", {"username": username or self.username, "name": ("!=", self.name)})
 
 	def get_blocked_modules(self):
 		"""Returns list of modules blocked for that user"""
@@ -820,13 +789,42 @@ class User(Document):
 
 		self.append("social_logins", social_logins)
 
+	def set_frappe_social_login_userid(self):
+		"""The `frappe` provider userid is this site's OIDC `sub` claim, so it must stay
+		server-controlled: generated once and never changed by a later write."""
+		if self.name in STANDARD_USERS:
+			return
+
+		stored_userid = None
+		if not self.is_new():
+			stored_userid = frappe.db.get_value(
+				"User Social Login",
+				{"parent": self.name, "provider": "frappe"},
+				"userid",
+			)
+
+		frappe_logins = [d for d in self.social_logins if d.provider == "frappe"]
+
+		if stored_userid:
+			if frappe_logins:
+				frappe_logins[0].userid = stored_userid
+				for extra in frappe_logins[1:]:
+					self.social_logins.remove(extra)
+			else:
+				self.set_social_login_userid("frappe", stored_userid)
+		elif not frappe_logins:
+			self.set_social_login_userid("frappe", frappe.generate_hash(length=39))
+
 	def get_restricted_ip_list(self):
 		return get_restricted_ip_list(self)
 
+	def is_ip_in_restricted_networks(self, ip: str | None) -> bool:
+		from frappe.utils.ip_network import get_ip_networks, is_ip_in_networks
+
+		return is_ip_in_networks(ip, get_ip_networks(self.restrict_ip or ""))
+
 	@classmethod
-	def find_by_credentials(
-		cls, user_name: str, password: str, validate_password: bool = True
-	):
+	def find_by_credentials(cls, user_name: str, password: str, validate_password: bool = True):
 		"""Find the user by credentials.
 
 		This is a login utility that needs to check login related system settings while finding the user.
@@ -836,9 +834,7 @@ class User(Document):
 		"""
 
 		login_with_mobile = cint(
-			frappe.db.get_single_value(
-				"System Settings", "allow_login_using_mobile_number"
-			)
+			frappe.db.get_single_value("System Settings", "allow_login_using_mobile_number")
 		)
 		login_with_username = cint(
 			frappe.db.get_single_value("System Settings", "allow_login_using_user_name")
@@ -850,9 +846,7 @@ class User(Document):
 		if login_with_username:
 			or_filters.append({"username": user_name})
 
-		users = frappe.get_all(
-			"User", fields=["name", "enabled"], or_filters=or_filters, limit=1
-		)
+		users = frappe.get_all("User", fields=["name", "enabled"], or_filters=or_filters, limit=1)
 		if not users:
 			return
 
@@ -875,9 +869,7 @@ class User(Document):
 			return
 
 		frappe.msgprint(
-			_("Newly created user {0} has no roles enabled.").format(
-				frappe.bold(self.name)
-			),
+			_("Newly created user {0} has no roles enabled.").format(frappe.bold(self.name)),
 			title=_("No Roles Specified"),
 			indicator="orange",
 			primary_action={
@@ -887,12 +879,23 @@ class User(Document):
 			},
 		)
 
+	def validate_ip_addr(self):
+		from frappe.utils.ip_network import validate_ip_networks
+
+		networks = validate_ip_networks(self.get_restricted_ip_list())
+		self.restrict_ip = ", ".join(str(network) for network in networks)
+
 
 @frappe.whitelist()
 def get_timezones():
+	return {"timezones": _get_timezones()}
+
+
+@lru_cache(maxsize=1)
+def _get_timezones():
 	import pytz
 
-	return {"timezones": pytz.all_timezones}
+	return sorted(pytz.common_timezones)
 
 
 @frappe.whitelist()
@@ -906,10 +909,7 @@ def get_all_roles():
 			"name": ("not in", frappe.permissions.AUTOMATIC_ROLES),
 			"disabled": 0,
 		},
-		or_filters={
-			"ifnull(restrict_to_domain, '')": "",
-			"restrict_to_domain": ("in", active_domains),
-		},
+		or_filters={"ifnull(restrict_to_domain, '')": "", "restrict_to_domain": ("in", active_domains)},
 		order_by="name",
 	)
 
@@ -917,13 +917,26 @@ def get_all_roles():
 
 
 @frappe.whitelist()
-def get_roles(arg=None):
+def get_roles(arg: None = None):
 	"""get roles for a user"""
-	return frappe.get_roles(frappe.form_dict["uid"])
+	user = frappe.form_dict.get("uid") or frappe.session.user
+	if user != frappe.session.user:
+		frappe.has_permission("User", "read", user, throw=True)
+	return frappe.get_roles(user)
 
 
 @frappe.whitelist()
-def get_perm_info(role):
+def get_current_user_roles() -> list[str]:
+	"""Return the logged-in user's roles.
+
+	Desk reads these from `frappe.boot.user.roles`. Clients that do not load
+	bootinfo have no such payload, so they fetch them here.
+	"""
+	return frappe.get_roles()
+
+
+@frappe.whitelist()
+def get_perm_info(role: str):
 	"""get permission info"""
 	from frappe.permissions import get_all_perms
 
@@ -932,18 +945,15 @@ def get_perm_info(role):
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 def update_password(
-	new_password: str,
-	logout_all_sessions: int = 0,
-	key: str | None = None,
-	old_password: str | None = None,
+	new_password: str, logout_all_sessions: int = 0, key: str | None = None, old_password: str | None = None
 ):
 	"""Update password for the current user.
 
 	Args:
-			new_password (str): New password.
-			logout_all_sessions (int, optional): If set to 1, all other sessions will be logged out. Defaults to 0.
-			key (str, optional): Password reset key. Defaults to None.
-			old_password (str, optional): Old password. Defaults to None.
+	        new_password (str): New password.
+	        logout_all_sessions (int, optional): If set to 1, all other sessions will be logged out. Defaults to 0.
+	        key (str, optional): Password reset key. Defaults to None.
+	        old_password (str, optional): Old password. Defaults to None.
 	"""
 
 	if len(new_password) > MAX_PASSWORD_SIZE:
@@ -956,7 +966,6 @@ def update_password(
 		handle_password_test_fail(feedback)
 
 	res = _get_user_for_update_password(key, old_password)
-
 	if res.get("message"):
 		frappe.local.response.http_status_code = 410
 		return res["message"]
@@ -985,22 +994,19 @@ def update_password(
 	frappe.db.set_value("User", user, "last_password_reset_date", today())
 	frappe.db.set_value("User", user, "reset_password_key", "")
 
+	if "mtp" in frappe.get_installed_apps():
+		return "/"
 	if user_doc.user_type == "System User":
-		# return get_default_path() or "/app"
-		return "/"
-	else:
-		# return redirect_url or get_default_path() or get_home_page()
-		return "/"
+		return get_default_path() or "/app"
+	return redirect_url or get_default_path() or get_home_page()
 
 
 @frappe.whitelist(allow_guest=True)
 def test_password_strength(
-	new_password: str, key=None, old_password=None, user_data: tuple | None = None
+	new_password: str, key: str | None = None, old_password: str | None = None, user_data: tuple | None = None
 ):
 	from frappe.utils.deprecations import deprecation_warning
-	from frappe.utils.password_strength import (
-		test_password_strength as _test_password_strength,
-	)
+	from frappe.utils.password_strength import test_password_strength as _test_password_strength
 
 	if key is not None or old_password is not None:
 		deprecation_warning(
@@ -1014,25 +1020,19 @@ def test_password_strength(
 
 	if not user_data:
 		user_data = frappe.db.get_value(
-			"User",
-			frappe.session.user,
-			["first_name", "middle_name", "last_name", "email", "birth_date"],
+			"User", frappe.session.user, ["first_name", "middle_name", "last_name", "email", "birth_date"]
 		)
 
 	if new_password:
 		result = _test_password_strength(new_password, user_inputs=user_data)
 		password_policy_validation_passed = False
-		minimum_password_score = (
-			cint(frappe.get_system_settings("minimum_password_score")) or 0
-		)
+		minimum_password_score = cint(frappe.get_system_settings("minimum_password_score")) or 0
 
 		# score should be greater than 0 and minimum_password_score
 		if result.get("score") and result.get("score") >= minimum_password_score:
 			password_policy_validation_passed = True
 
-		result["feedback"][
-			"password_policy_validation_passed"
-		] = password_policy_validation_passed
+		result["feedback"]["password_policy_validation_passed"] = password_policy_validation_passed
 		result.pop("password", None)
 		return result
 
@@ -1043,7 +1043,10 @@ def has_email_account(email: str):
 
 
 @frappe.whitelist(allow_guest=False)
-def get_email_awaiting(user):
+def get_email_awaiting(user: str):
+	if user != frappe.session.user:
+		frappe.has_permission("User", "read", doc=user, throw=True)
+
 	return frappe.get_all(
 		"User Email",
 		fields=["email_account", "email_id"],
@@ -1056,10 +1059,7 @@ def ask_pass_update():
 	from frappe.utils import set_default
 
 	password_list = frappe.get_all(
-		"User Email",
-		filters={"awaiting_password": 1, "used_oauth": 0},
-		pluck="parent",
-		distinct=True,
+		"User Email", filters={"awaiting_password": 1, "used_oauth": 0}, pluck="parent", distinct=True
 	)
 	set_default("email_user_password", ",".join(password_list))
 
@@ -1070,34 +1070,50 @@ def _get_user_for_update_password(key, old_password):
 	if key:
 		hashed_key = sha256_hash(key)
 		user = frappe.db.get_value(
-			"User",
-			{"reset_password_key": hashed_key},
-			["name", "last_reset_password_key_generated_on"],
+			"User", {"reset_password_key": hashed_key}, ["name", "last_reset_password_key_generated_on"]
 		)
 		result.user, last_reset_password_key_generated_on = user or (None, None)
 		if result.user:
 			reset_password_link_expiry = cint(
-				frappe.db.get_single_value(
-					"System Settings", "reset_password_link_expiry_duration"
-				)
+				frappe.db.get_single_value("System Settings", "reset_password_link_expiry_duration")
 			)
 			if (
 				reset_password_link_expiry
 				and now_datetime()
-				> last_reset_password_key_generated_on
-				+ timedelta(seconds=reset_password_link_expiry)
+				> last_reset_password_key_generated_on + timedelta(seconds=reset_password_link_expiry)
 			):
 				result.message = _("The reset password link has been expired")
 		else:
-			result.message = _(
-				"The reset password link has either been used before or is invalid"
-			)
+			result.message = _("The reset password link has either been used before or is invalid")
 	elif old_password:
 		# verify old password
 		frappe.local.login_manager.check_password(frappe.session.user, old_password)
 		user = frappe.session.user
 		result.user = user
 	return result
+
+
+def rewrite_owner_fields(old_name: str, new_name: str, commit: bool = False):
+	"""Point `owner` and `modified_by` at a renamed user's new name in every table.
+
+	Neither column is indexed, so this runs for minutes on a large site; `commit` releases the
+	read view and its row locks one statement at a time. Running it again is safe. If a new user
+	has taken the old name since, rows written after that user was created are theirs and stay.
+	"""
+	tables = frappe.db.get_tables()
+	for tab in tables:
+		desc = frappe.db.get_table_columns_description(tab)
+		has_fields = [d.get("name") for d in desc if d.get("name") in ["owner", "modified_by"]]
+		table = Table(tab)
+		taken_by, taken_at = frappe.db.get_value("User", old_name, ["name", "creation"]) or (None, None)
+		if taken_by == new_name:
+			taken_at = None
+		for field in has_fields:
+			query = frappe.qb.update(table).set(table[field], new_name).where(table[field] == old_name)
+			if taken_at:
+				written_at = table.creation if field == "owner" else table.modified
+				query = query.where(written_at < taken_at)
+			query.run(auto_commit=commit)
 
 
 def reset_user_data(user):
@@ -1111,7 +1127,7 @@ def reset_user_data(user):
 
 
 @frappe.whitelist(methods=["POST"])
-def verify_password(password):
+def verify_password(password: str):
 	frappe.local.login_manager.check_password(frappe.session.user, password)
 
 
@@ -1127,7 +1143,9 @@ def sign_up(email: str, full_name: str, redirect_to: str) -> tuple[int, str]:
 		else:
 			return 0, _("Registered but disabled")
 	else:
-		if frappe.db.get_creation_count("User", 60) > 300:
+		max_signups_allowed_per_hour = cint(frappe.get_system_settings("max_signups_allowed_per_hour") or 300)
+		users_created_past_hour = frappe.db.get_creation_count("User", 60)
+		if users_created_past_hour >= max_signups_allowed_per_hour:
 			frappe.respond_as_web_page(
 				_("Temporarily Disabled"),
 				_(
@@ -1153,12 +1171,12 @@ def sign_up(email: str, full_name: str, redirect_to: str) -> tuple[int, str]:
 		user.insert()
 
 		# set default signup role as per Portal Settings
-		default_role = frappe.db.get_single_value("Portal Settings", "default_role")
+		default_role = frappe.get_single_value("Portal Settings", "default_role")
 		if default_role:
 			user.add_roles(default_role)
 
 		if redirect_to:
-			frappe.cache.hset("redirect_after_login", user.name, redirect_to)
+			frappe.cache.hset("redirect_after_login", user.name, sanitize_redirect(redirect_to))
 
 		if user.flags.email_sent:
 			return 1, _("Please check your email for verification")
@@ -1168,30 +1186,37 @@ def sign_up(email: str, full_name: str, redirect_to: str) -> tuple[int, str]:
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=get_password_reset_limit, seconds=60 * 60)
-def reset_password(user: str) -> str:
+def reset_password(user: str) -> None:
+	# Always return the same generic response regardless of whether the user
+	# exists, is disabled, or is restricted. This prevents username enumeration
+	# via different messages or HTTP status codes (CWE-204).
+
 	try:
-		user: User = frappe.get_doc("User", user)
-		if user.name == "Administrator":
-			return "not allowed"
-		if not user.enabled:
-			return "disabled"
-
-		user.validate_reset_password()
-		user.reset_password(send_email=True)
-
-		return frappe.msgprint(
-			msg=_("Password reset instructions have been sent to your email"),
-			title=_("Password Email Sent"),
-		)
+		user_doc: User = frappe.get_doc("User", user)
+		if user_doc.name != "Administrator" and user_doc.enabled:
+			user_doc.validate_reset_password()
+			user_doc._reset_password(send_email=True)
+		# For Administrator or disabled users: silently skip — same response below
 	except frappe.DoesNotExistError:
-		frappe.local.response["http_status_code"] = 404
 		frappe.clear_messages()
-		return "not found"
+	except frappe.OutgoingEmailError:
+		frappe.clear_messages()
+		frappe.log_error(title="Password reset email could not be sent", message=frappe.get_traceback())
+	except Exception:
+		frappe.clear_messages()
+		frappe.log_error(title="Password reset failed unexpectedly", message=frappe.get_traceback())
+
+	frappe.msgprint(
+		msg=_(
+			"If this email is registered with us, we have sent password reset instructions to it. Please check your inbox."
+		),
+		title=_("Password Reset"),
+	)
 
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
-def user_query(doctype, txt, searchfield, start, page_len, filters):
+def user_query(doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict[str, Any]):
 	doctype = "User"
 
 	list_filters = {
@@ -1202,16 +1227,10 @@ def user_query(doctype, txt, searchfield, start, page_len, filters):
 	# Check if we have a search term, and decide the filters depending on the search term
 	or_filters = [[searchfield, "like", f"%{txt}%"]]
 	if "name" in searchfield:
-		or_filters += [
-			[field, "like", f"%{txt}%"]
-			for field in ("first_name", "middle_name", "last_name")
-		]
+		or_filters += [[field, "like", f"%{txt}%"] for field in ("first_name", "middle_name", "last_name")]
 
 	if filters:
-		if not (
-			filters.get("ignore_user_type")
-			and frappe.session.data.user_type == "System User"
-		):
+		if not (filters.get("ignore_user_type") and frappe.session.data.user_type == "System User"):
 			list_filters["user_type"] = ["!=", "Website User"]
 
 		filters.pop("ignore_user_type", None)
@@ -1237,17 +1256,13 @@ def get_total_users():
 		FROM `tabUser`
 		WHERE `enabled` = 1
 		AND `user_type` = 'System User'
-		AND `name` NOT IN ({})""".format(
-				", ".join(["%s"] * len(STANDARD_USERS))
-			),
+		AND `name` NOT IN ({})""".format(", ".join(["%s"] * len(STANDARD_USERS))),
 			STANDARD_USERS,
 		)[0][0]
 	)
 
 
-def get_system_users(
-	exclude_users: Iterable[str] | str | None = None, limit: int | None = None
-):
+def get_system_users(exclude_users: Iterable[str] | str | None = None, limit: int | None = None):
 	_excluded_users = list(STANDARD_USERS)
 	if isinstance(exclude_users, str):
 		_excluded_users.append(exclude_users)
@@ -1272,30 +1287,22 @@ def get_active_users():
 		"""select count(*) from `tabUser`
 		where enabled = 1 and user_type != 'Website User'
 		and name not in ({})
-		and hour(timediff(now(), last_active)) < 72""".format(
-			", ".join(["%s"] * len(STANDARD_USERS))
-		),
+		and hour(timediff(now(), last_active)) < 72""".format(", ".join(["%s"] * len(STANDARD_USERS))),
 		STANDARD_USERS,
 	)[0][0]
 
 
 def get_website_users():
 	"""Returns total no. of website users"""
-	return frappe.db.count(
-		"User", filters={"enabled": True, "user_type": "Website User"}
-	)
+	return frappe.db.count("User", filters={"enabled": True, "user_type": "Website User"})
 
 
 def get_active_website_users():
 	"""Returns No. of website users who logged in, in the last 3 days"""
 	return frappe.db.sql(
-		"""select count(*)
-		   from `tabUser`
-		   where enabled = 1 and user_type = 'Website User'
-			   and hour (
-			   timediff(now()
-			   , last_active))
-			   < 72"""
+		"""select count(*) from `tabUser`
+		where enabled = 1 and user_type = 'Website User'
+		and hour(timediff(now(), last_active)) < 72"""
 	)[0][0]
 
 
@@ -1320,17 +1327,13 @@ def notify_admin_access_to_system_manager(login_manager=None):
 		and login_manager.user == "Administrator"
 		and frappe.local.conf.notify_admin_access_to_system_manager
 	):
-		site = '<a href="{0}" target="_blank">{0}</a>'.format(
-			frappe.local.request.host_url
-		)
-		date_and_time = "<b>{}</b>".format(
-			format_datetime(now_datetime(), format_string="medium")
-		)
+		site = '<a href="{0}" target="_blank">{0}</a>'.format(frappe.local.request.host_url)
+		date_and_time = "<b>{}</b>".format(format_datetime(now_datetime(), format_string="medium"))
 		ip_address = frappe.local.request_ip
 
-		access_message = _(
-			"Administrator accessed {0} on {1} via IP Address {2}."
-		).format(site, date_and_time, ip_address)
+		access_message = _("Administrator accessed {0} on {1} via IP Address {2}.").format(
+			site, date_and_time, ip_address
+		)
 
 		frappe.sendmail(
 			recipients=get_system_managers(),
@@ -1349,22 +1352,34 @@ def handle_password_test_fail(feedback: dict):
 	suggestions = feedback.get("suggestions", [])
 	warning = feedback.get("warning", "")
 
-	frappe.throw(msg=" ".join([warning, *suggestions]), title=_("Invalid Password"))
+	# Add fallback suggestion if nothing provided
+	if not (suggestions or warning):
+		suggestions = [_("Better add a few more letters or another word")]
 
+	message_parts = []
 
-def update_gravatar(name):
-	gravatar = has_gravatar(name)
-	if gravatar:
-		frappe.db.set_value("User", name, "user_image", gravatar)
+	if warning:
+		message_parts.append(f'<div class="alert alert-warning" role="alert">{warning}</div>')
+
+	if suggestions:
+		suggestions_html = (
+			'<ul style="margin: 0; padding-left: 1em;">'
+			+ "".join(f"<li>{suggestion}</li>" for suggestion in suggestions)
+			+ "</ul>"
+		)
+		message_parts.append(suggestions_html)
+
+	frappe.throw(
+		msg="".join(message_parts),
+		title=_("Password requirements not met"),
+	)
 
 
 def throttle_user_creation():
-	if frappe.flags.in_import:
+	if frappe.flags.in_import or frappe.flags.in_test:
 		return
 
-	if frappe.db.get_creation_count("User", 60) > frappe.local.conf.get(
-		"throttle_user_limit", 60
-	):
+	if frappe.db.get_creation_count("User", 60) > frappe.local.conf.get("throttle_user_limit", 60):
 		frappe.throw(_("Throttled"))
 
 
@@ -1375,9 +1390,8 @@ def get_role_profile(role_profile: str):
 
 @frappe.whitelist()
 def get_module_profile(module_profile: str):
-	module_profile = frappe.get_doc(
-		"Module Profile", {"module_profile_name": module_profile}
-	)
+	frappe.has_permission("Module Profile", "read", throw=True)
+	module_profile = frappe.get_doc("Module Profile", {"module_profile_name": module_profile})
 	return module_profile.get("block_modules")
 
 
@@ -1410,9 +1424,7 @@ def create_contact(user, ignore_links=False, ignore_mandatory=False):
 				contact.add_phone(user.mobile_no, is_primary_mobile_no=True)
 
 			contact.insert(
-				ignore_permissions=True,
-				ignore_links=ignore_links,
-				ignore_mandatory=ignore_mandatory,
+				ignore_permissions=True, ignore_links=ignore_links, ignore_mandatory=ignore_mandatory
 			)
 		except frappe.DuplicateEntryError:
 			pass
@@ -1424,15 +1436,12 @@ def create_contact(user, ignore_links=False, ignore_mandatory=False):
 			contact.gender = user.gender
 
 			# Add mobile number if phone does not exists in contact
-			if user.phone and not any(
-				new_contact.phone == user.phone for new_contact in contact.phone_nos
-			):
+			if user.phone and not any(new_contact.phone == user.phone for new_contact in contact.phone_nos):
 				# Set primary phone if there is no primary phone number
 				contact.add_phone(
 					user.phone,
 					is_primary_phone=not any(
-						new_contact.is_primary_phone == 1
-						for new_contact in contact.phone_nos
+						new_contact.is_primary_phone == 1 for new_contact in contact.phone_nos
 					),
 				)
 
@@ -1444,8 +1453,7 @@ def create_contact(user, ignore_links=False, ignore_mandatory=False):
 				contact.add_phone(
 					user.mobile_no,
 					is_primary_mobile_no=not any(
-						new_contact.is_primary_mobile_no == 1
-						for new_contact in contact.phone_nos
+						new_contact.is_primary_mobile_no == 1 for new_contact in contact.phone_nos
 					),
 				)
 
@@ -1454,11 +1462,11 @@ def create_contact(user, ignore_links=False, ignore_mandatory=False):
 			raise frappe.RetryBackgroundJobError
 
 
-def get_restricted_ip_list(user):
+def get_restricted_ip_list(user) -> list[str] | None:
 	if not user.restrict_ip:
 		return
 
-	return [i.strip() for i in user.restrict_ip.split(",")]
+	return [entry.strip() for entry in user.restrict_ip.split(",") if entry.strip()]
 
 
 @frappe.whitelist(methods=["POST"])
@@ -1478,11 +1486,11 @@ def generate_keys(user: str):
 	user_details.api_secret = api_secret
 	user_details.save()
 
-	return {"api_secret": api_secret}
+	return {"api_key": user_details.api_key, "api_secret": api_secret}
 
 
 @frappe.whitelist()
-def switch_theme(theme):
+def switch_theme(theme: str):
 	if theme in ["Dark", "Light", "Automatic"]:
 		frappe.db.set_value("User", frappe.session.user, "desk_theme", theme)
 
@@ -1516,10 +1524,21 @@ def impersonate(user: str, reason: str):
 		"Notification Log",
 		for_user=user,
 		from_user=frappe.session.user,
-		subject=_("{0} just impersonated as you. They gave this reason: {1}").format(
-			impersonator, reason
-		),
+		subject=_("{0} just impersonated as you. They gave this reason: {1}").format(impersonator, reason),
 	)
 	notification.set("type", "Alert")
 	notification.insert(ignore_permissions=True)
+	# notify user via email too
+	outgoing_email_exists = frappe.db.exists("Email Account", {"default_outgoing": 1, "awaiting_password": 0})
+	if outgoing_email_exists:
+		user_email = frappe.db.get_value("User", user, "email")
+		email_message = _(
+			"User {0} has started an impersonation session as you. <br><br><b>Reason provided:</b> {1}"
+		).format(escape_html(impersonator), escape_html(reason))
+
+		frappe.sendmail(
+			recipients=[user_email],
+			subject=_("Security Alert: Your account is being impersonated"),
+			content=email_message,
+		)
 	frappe.local.login_manager.impersonate(user)

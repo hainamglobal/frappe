@@ -40,7 +40,7 @@ frappe.ui.form.on("Web Form", {
 				__("Standard Web Forms can not be modified, duplicate the Web Form instead.")
 			);
 		}
-		render_list_settings_message(frm);
+		on_controlled_access_change(frm);
 
 		frm.trigger("set_fields");
 		frm.trigger("add_get_fields_button");
@@ -48,9 +48,9 @@ frappe.ui.form.on("Web Form", {
 		frm.trigger("render_condition_table");
 	},
 
-	login_required: function (frm) {
-		render_list_settings_message(frm);
-	},
+	login_required: on_controlled_access_change,
+
+	key_required: on_controlled_access_change,
 
 	anonymous: function (frm) {
 		if (frm.doc.anonymous) {
@@ -59,12 +59,8 @@ frappe.ui.form.on("Web Form", {
 	},
 
 	validate: function (frm) {
-		if (!frm.doc.login_required) {
-			frm.set_value("allow_multiple", 0);
-			frm.set_value("allow_edit", 0);
-			frm.set_value("show_list", 0);
-		}
-
+		// allow_delete is hidden (depends_on allow_multiple) and would otherwise
+		// retain a stale value while server-side checks read it directly.
 		!frm.doc.allow_multiple && frm.set_value("allow_delete", 0);
 		frm.doc.allow_multiple && frm.set_value("show_list", 1);
 
@@ -132,11 +128,26 @@ frappe.ui.form.on("Web Form", {
 	set_fields(frm) {
 		let doc = frm.doc;
 
-		let update_options = (options) => {
-			[frm.fields_dict.web_form_fields.grid, frm.fields_dict.list_columns.grid].forEach(
-				(obj) => {
-					obj.update_docfield_property("fieldname", "options", options);
-				}
+		let as_select_option = (df) => ({
+			label: df.label,
+			value: df.fieldname,
+		});
+		let update_options = (fields) => {
+			frm.fields_dict.web_form_fields.grid.update_docfield_property(
+				"fieldname",
+				"options",
+				fields.map(as_select_option)
+			);
+			frm.fields_dict.list_columns.grid.update_docfield_property(
+				"fieldname",
+				"options",
+				fields
+					.filter(
+						(df) =>
+							!frappe.model.no_value_type.includes(df.fieldtype) &&
+							df.is_virtual !== 1
+					)
+					.map(as_select_option)
 			);
 		};
 
@@ -146,14 +157,12 @@ frappe.ui.form.on("Web Form", {
 			return;
 		}
 
-		update_options([`Fetching fields from ${doc.doc_type}...`]);
+		update_options([
+			{ label: __("Fetching fields from {0}...", [doc.doc_type]), fieldname: "" },
+		]);
 
 		get_fields_for_doctype(doc.doc_type).then((fields) => {
-			let as_select_option = (df) => ({
-				label: df.label,
-				value: df.fieldname,
-			});
-			update_options(fields.map(as_select_option));
+			update_options(fields);
 
 			let currency_fields = fields
 				.filter((df) => ["Currency", "Float"].includes(df.fieldtype))
@@ -161,7 +170,7 @@ frappe.ui.form.on("Web Form", {
 			if (!currency_fields.length) {
 				currency_fields = [
 					{
-						label: `No currency fields in ${doc.doc_type}`,
+						label: __("No currency fields in {0}", [doc.doc_type]),
 						value: "",
 						disabled: true,
 					},
@@ -269,13 +278,10 @@ frappe.ui.form.on("Web Form", {
 				title: __("Set Filters"),
 				fields: fields,
 				primary_action: function () {
-					let values = this.get_values();
-					if (values) {
-						this.hide();
-						let filters = frm.filter_group.get_filters();
-						frm.set_value("condition_json", JSON.stringify(filters));
-						frm.trigger("render_condition_table");
-					}
+					this.hide();
+					let filters = frm.filter_group.get_filters();
+					frm.set_value("condition_json", JSON.stringify(filters));
+					frm.trigger("render_condition_table");
 				},
 				primary_action_label: "Set",
 			});
@@ -301,6 +307,7 @@ frappe.ui.form.on("Web Form List Column", {
 		if (!df) return;
 		doc.fieldtype = df.fieldtype;
 		doc.label = df.label;
+		doc.options = df.options;
 		frm.refresh_field("list_columns");
 	},
 });
@@ -356,22 +363,41 @@ function get_fields_for_doctype(doctype) {
 	});
 }
 
+function on_controlled_access_change(frm) {
+	const has_controlled_access = frm.doc.login_required || frm.doc.key_required;
+	if (!has_controlled_access) {
+		frm.set_value("allow_multiple", 0);
+		frm.set_value("allow_edit", 0);
+		frm.set_value("allow_delete", 0);
+		frm.set_value("show_list", 0);
+	}
+	render_list_settings_message(frm);
+}
+
 function render_list_settings_message(frm) {
 	// render list setting message
-	if (frm.fields_dict["list_setting_message"] && !frm.doc.login_required) {
-		const go_to_login_required_field = `
-			<code class="pointer" title="${__("Go to Login Required field")}">
-				${__("login_required")}
+	if (
+		frm.fields_dict["list_setting_message"] &&
+		!frm.doc.login_required &&
+		!frm.doc.key_required
+	) {
+		const go_to_access_fields = `
+			<code class="pointer" title="${__("Go to Access Control section")}">
+				${__("Login Required")}
+			</code>
+			${__("or")}
+			<code class="pointer" title="${__("Go to Access Control section")}">
+				${__("Key Required")}
 			</code>
 		`;
 		let message = __(
-			"Login is required to see web form list view. Enable {0} to see list settings",
-			[go_to_login_required_field]
+			"Login or a request key is required to see web form list view. Enable {0} to see list settings",
+			[go_to_access_fields]
 		);
 		$(frm.fields_dict["list_setting_message"].wrapper)
 			.html($(`<div class="form-message blue">${message}</div>`))
 			.find("code")
-			.click(() => frm.scroll_to_field("login_required"));
+			.click(() => frm.scroll_to_field("access_control_section"));
 	} else {
 		$(frm.fields_dict["list_setting_message"].wrapper).empty();
 	}

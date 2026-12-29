@@ -148,12 +148,20 @@ frappe.ui.keys.show_keyboard_shortcut_dialog = () => {
 frappe.ui.keys.get_key = function (e) {
 	var keycode = e.keyCode || e.which;
 	var key = frappe.ui.keys.key_map[keycode] || String.fromCharCode(keycode);
+	let shift = e.shiftKey;
+
+	// non-US layouts type these on other keys, so name them by the US keystroke
+	const typed = frappe.ui.keys.typed_char_map[e.key];
+	if (typed) {
+		shift = typed[1] || (shift && key === typed[0]);
+		key = typed[0];
+	}
 
 	if (e.ctrlKey || e.metaKey) {
 		// add ctrl+ the key
 		key = "ctrl+" + key;
 	}
-	if (e.shiftKey) {
+	if (shift) {
 		// add shift+ the key
 		key = "shift+" + key;
 	}
@@ -302,6 +310,13 @@ frappe.ui.keys.key_map = {
 	190: ">",
 };
 
+frappe.ui.keys.typed_char_map = {
+	"/": ["/", false],
+	"?": ["/", true],
+	"<": ["<", true],
+	">": [">", true],
+};
+
 "abcdefghijklmnopqrstuvwxyz".split("").forEach((letter, i) => {
 	frappe.ui.keys.key_map[65 + i] = letter;
 });
@@ -322,6 +337,7 @@ frappe.ui.keyCode = {
 function handle_escape_key() {
 	close_grid_and_dialog();
 	document.activeElement?.blur();
+	$(document).trigger("escape");
 }
 
 function close_grid_and_dialog() {
@@ -339,3 +355,14 @@ function close_grid_and_dialog() {
 		return false;
 	}
 }
+
+$.fn.enterKey = function (fnc) {
+	return this.each(function () {
+		$(this).keypress(function (ev) {
+			var keycode = ev.keyCode ? ev.keyCode : ev.which;
+			if (keycode == "13") {
+				fnc.call(this, ev);
+			}
+		});
+	});
+};

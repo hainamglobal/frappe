@@ -19,7 +19,7 @@ def get_user_settings(doctype, for_update=False):
 			where `user`=%s and `doctype`=%s""",
 			(frappe.session.user, doctype),
 		)
-		user_settings = user_settings and user_settings[0][0] or "{}"
+		user_settings = (user_settings and user_settings[0][0]) or "{}"
 
 		if not for_update:
 			update_user_settings(doctype, user_settings, True)
@@ -64,14 +64,14 @@ def sync_user_settings():
 
 
 @frappe.whitelist()
-def save(doctype, user_settings):
+def save(doctype: str, user_settings: str):
 	user_settings = json.loads(user_settings or "{}")
 	update_user_settings(doctype, user_settings)
 	return user_settings
 
 
 @frappe.whitelist()
-def get(doctype):
+def get(doctype: str):
 	return get_user_settings(doctype)
 
 

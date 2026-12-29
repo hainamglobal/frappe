@@ -29,9 +29,10 @@ realtime.use(authenticate);
 
 // load and register handlers
 const frappe_handlers = require("./handlers/frappe_handlers");
-const _app_handlers = {};
+const _app_handlers = Object.create(null);
 
 function get_app_handlers(app) {
+	if (typeof app !== "string" || !/^[a-zA-Z0-9_]+$/.test(app)) return null;
 	if (app in _app_handlers) {
 		return _app_handlers[app];
 	}
@@ -102,5 +103,9 @@ const subscriber = get_redis_subscriber();
 let uds = conf.socketio_uds;
 let port = conf.socketio_port;
 server.listen(uds || port, () => {
-	console.log("Realtime service listening on: ", uds || port);
+	if (uds) {
+		console.log(`Realtime service listening on UDS: ${uds}`);
+	} else {
+		console.log(`Realtime service listening on: ws://0.0.0.0:${port}`);
+	}
 });

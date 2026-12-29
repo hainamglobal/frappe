@@ -395,14 +395,11 @@ export default class ChartWidget extends Widget {
 		let dialog = new frappe.ui.Dialog({
 			title: __("Set Filters for {0}", [__(this.chart_doc.chart_name)]),
 			fields: fields,
-			primary_action: function () {
-				let values = this.get_values();
-				if (values) {
-					this.hide();
-					me.filters = values;
-					me.save_chart_config_for_user({ filters: me.filters });
-					me.fetch_and_update_chart();
-				}
+			primary_action: function (values) {
+				this.hide();
+				me.filters = values;
+				me.save_chart_config_for_user({ filters: me.filters });
+				me.fetch_and_update_chart();
 			},
 			primary_action_label: __("Set"),
 		});
@@ -629,10 +626,11 @@ export default class ChartWidget extends Widget {
 			chart_args.data.start = new Date(`${heatmap_year}-01-01`);
 			chart_args.data.end = new Date(`${heatmap_year + 1}-01-01`);
 		}
-
+		if (this.chart_doc.show_values_over_chart) chart_args.valuesOverPoints = true;
 		let set_options = (options) => {
 			let custom_options = JSON.parse(options);
 			for (let key in custom_options) {
+				if (key === "__proto__") continue;
 				if (
 					typeof chart_args[key] === "object" &&
 					typeof custom_options[key] === "object"

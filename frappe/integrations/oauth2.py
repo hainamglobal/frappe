@@ -14,6 +14,7 @@ from frappe.oauth import (
 	get_server_url,
 	get_userinfo,
 )
+from frappe.sessions import get_csrf_token
 
 
 def get_oauth_server():
@@ -44,7 +45,7 @@ def encode_params(params):
 	return urlencode(params, quote_via=quote)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def approve(*args, **kwargs):
 	r = frappe.request
 
@@ -54,7 +55,7 @@ def approve(*args, **kwargs):
 			frappe.flags.oauth_credentials,
 		) = get_oauth_server().validate_authorization_request(r.url, r.method, r.get_data(), r.headers)
 
-		headers, body, status = get_oauth_server().create_authorization_response(
+		headers, _body, _status = get_oauth_server().create_authorization_response(
 			uri=frappe.flags.oauth_credentials["redirect_uri"],
 			body=r.get_data(),
 			headers=r.headers,
@@ -71,15 +72,25 @@ def approve(*args, **kwargs):
 		return generate_json_error_response(e)
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 def authorize(**kwargs):
+	request_data = frappe.request.get_data(as_text=True) if frappe.request.method == "POST" else ""
+	if request_data and frappe.request.mimetype != "application/x-www-form-urlencoded":
+		frappe.throw(
+			frappe._("Authorization POST requests must use application/x-www-form-urlencoded"),
+			frappe.UnsupportedMediaType,
+		)
+
 	success_url = "/api/method/frappe.integrations.oauth2.approve?" + encode_params(sanitize_kwargs(kwargs))
 	failure_url = frappe.form_dict["redirect_uri"] + "?error=access_denied"
 
 	if frappe.session.user == "Guest":
 		# Force login, redirect to preauth again.
+		redirect_to = frappe.request.url
+		if request_data:
+			redirect_to += ("&" if "?" in redirect_to else "?") + request_data
 		frappe.local.response["type"] = "redirect"
-		frappe.local.response["location"] = "/login?" + encode_params({"redirect-to": frappe.request.url})
+		frappe.local.response["location"] = "/login?" + encode_params({"redirect-to": redirect_to})
 	else:
 		try:
 			r = frappe.request
@@ -93,11 +104,25 @@ def authorize(**kwargs):
 				frappe.flags.oauth_credentials["client_id"],
 				"skip_authorization",
 			)
-			unrevoked_tokens = frappe.get_all("OAuth Bearer Token", filters={"status": "Active"})
+			unrevoked_tokens = frappe.db.exists(
+				"OAuth Bearer Token",
+				{
+					"status": "Active",
+					"user": frappe.session.user,
+					"client": frappe.flags.oauth_credentials["client_id"],
+				},
+			)
 
 			if skip_auth or (get_oauth_settings().skip_authorization == "Auto" and unrevoked_tokens):
+				headers, _body, _status = get_oauth_server().create_authorization_response(
+					uri=frappe.flags.oauth_credentials["redirect_uri"],
+					body=r.get_data(),
+					headers=r.headers,
+					scopes=scopes,
+					credentials=frappe.flags.oauth_credentials,
+				)
 				frappe.local.response["type"] = "redirect"
-				frappe.local.response["location"] = success_url
+				frappe.local.response["location"] = headers.get("Location")
 			else:
 				if "openid" in scopes:
 					scopes.remove("openid")
@@ -110,6 +135,7 @@ def authorize(**kwargs):
 						"success_url": success_url,
 						"failure_url": failure_url,
 						"details": scopes,
+						"csrf_token": get_csrf_token(),
 					}
 				)
 				resp_html = frappe.render_template(
@@ -120,11 +146,11 @@ def authorize(**kwargs):
 			return generate_json_error_response(e)
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["POST"])
 def get_token(*args, **kwargs):
 	try:
 		r = frappe.request
-		headers, body, status = get_oauth_server().create_token_response(
+		_headers, body, _status = get_oauth_server().create_token_response(
 			r.url, r.method, r.form, r.headers, frappe.flags.oauth_credentials
 		)
 		body = frappe._dict(json.loads(body))
@@ -141,11 +167,11 @@ def get_token(*args, **kwargs):
 		return generate_json_error_response(e)
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["POST"])
 def revoke_token(*args, **kwargs):
 	try:
 		r = frappe.request
-		headers, body, status = get_oauth_server().create_revocation_response(
+		_headers, _body, status = get_oauth_server().create_revocation_response(
 			r.url,
 			headers=r.headers,
 			body=r.form,
@@ -160,11 +186,11 @@ def revoke_token(*args, **kwargs):
 	return
 
 
-@frappe.whitelist()
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 def openid_profile(*args, **kwargs):
 	try:
 		r = frappe.request
-		headers, body, status = get_oauth_server().create_userinfo_response(
+		_headers, body, _status = get_oauth_server().create_userinfo_response(
 			r.url,
 			headers=r.headers,
 			body=r.form,
@@ -202,8 +228,8 @@ def openid_configuration():
 	)
 
 
-@frappe.whitelist(allow_guest=True)
-def introspect_token(token=None, token_type_hint=None):
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def introspect_token(token: str, token_type_hint: str | None = None):
 	if token_type_hint not in ["access_token", "refresh_token"]:
 		token_type_hint = "access_token"
 	try:

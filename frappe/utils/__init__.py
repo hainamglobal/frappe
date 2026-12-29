@@ -14,6 +14,7 @@ from collections.abc import (
 	Container,
 	Generator,
 	Iterable,
+	Mapping,
 	MutableMapping,
 	MutableSequence,
 	Sequence,
@@ -65,11 +66,67 @@ def get_fullname(user=None):
 
 
 def get_email_address(user=None):
-	"""get the email address of the user from User"""
+	"""Return the user's email, or None if the user doesn't exist.
+
+	An empty `user` means the session user, so pass an optional field as `user and get_email_address(user)`.
+	"""
 	if not user:
 		user = frappe.session.user
 
-	return frappe.db.get_value("User", user, "email")
+	return frappe.get_cached_value("User", user, "email")
+
+
+def get_user_display_id(user: str | None = None) -> str:
+	"""Return how to refer to a user, in text or in a record that names them (such as a comment's
+	author): their email, or the ID for Administrator, Guest and users that no longer exist.
+
+	An empty `user` means the session user, so pass an optional field as `user and get_user_display_id(user)`.
+	Not an address: use `get_mail_sender` for a sender, `get_email_addresses` for recipients and
+	`get_email_address` for an address to store.
+	"""
+	user = user or frappe.session.user
+	if user in frappe.STANDARD_USERS:
+		return user
+
+	return get_email_address(user) or user
+
+
+def get_email_addresses(users: Iterable[str | None], *, enabled: bool | None = True) -> set[str]:
+	"""Return the emails of the given users.
+
+	Not aligned with `users`: Guest, users that don't exist and users without an email are left out.
+	`enabled` limits them to enabled (True, the default) or disabled (False) users; None includes either.
+	"""
+	users = {user for user in users if user}
+	if not users:
+		return set()
+
+	filters = [["name", "in", users], ["name", "!=", "Guest"], ["email", "is", "set"]]
+	if enabled is not None:
+		filters.append(["enabled", "=", int(enabled)])
+
+	return set(frappe.get_all("User", filters=filters, pluck="email"))
+
+
+def get_user_by_email(
+	email: str | None, *, include_standard_users: bool = False, enabled: bool | None = None
+) -> str | None:
+	"""Return the ID of the user with this email, or None.
+
+	Administrator and Guest are left out unless `include_standard_users` is True.
+	`enabled` limits the match to enabled (True) or disabled (False) users; None matches either.
+	"""
+	if not email:
+		return None
+
+	filters = {"email": email.strip().lower()}
+	if not include_standard_users:
+		filters["name"] = ("not in", frappe.STANDARD_USERS)
+
+	if enabled is not None:
+		filters["enabled"] = int(enabled)
+
+	return frappe.db.get_value("User", filters)
 
 
 def get_formatted_email(user, mail=None):
@@ -91,15 +148,36 @@ def get_formatted_email(user, mail=None):
 		return cstr(make_header(decode_header(formataddr((fullname, mail)))))
 
 
-def extract_email_id(email):
+def get_mail_sender(user: str | None = None) -> str | None:
+	"""Return the sender to pass to `frappe.sendmail` or `frappe.core.doctype.communication.email.make`
+	for mail a user (by default, the session user) sends: `John Doe <johndoe@example.com>`, or the ID for
+	Administrator and Guest, which both resolve themselves.
+
+	Not an address to store: use `get_email_address` for that.
+	"""
+	user = user or frappe.session.user
+	if user in frappe.STANDARD_USERS:
+		return user
+
+	return get_formatted_email(user) or None
+
+
+def extract_email_id(email: str) -> str:
 	"""fetch only the email part of the Email Address"""
+	if not email:
+		return ""
 	return cstr(parse_addr(email)[1])
 
 
-def validate_phone_number_with_country_code(phone_number: str, fieldname: str) -> None:
+def validate_phone_number_with_country_code(
+	phone_number: str, fieldname: str | None = None, label: str | None = None
+) -> None:
 	from phonenumbers import NumberParseException, is_valid_number, parse
 
 	from frappe import _
+
+	if not (fieldname or label):
+		raise TypeError("validate_phone_number_with_country_code() requires a fieldname or label")
 
 	if not phone_number:
 		return
@@ -117,7 +195,7 @@ def validate_phone_number_with_country_code(phone_number: str, fieldname: str) -
 	finally:
 		if not valid_number:
 			frappe.throw(
-				error_message.format(frappe.bold(phone_number), frappe.bold(fieldname)),
+				error_message.format(frappe.bold(phone_number), frappe.bold(label or fieldname)),
 				title=error_title,
 				exc=frappe.InvalidPhoneNumberError,
 			)
@@ -127,6 +205,9 @@ def validate_phone_number(phone_number, throw=False):
 	"""Returns True if valid phone number"""
 	if not phone_number:
 		return False
+
+	if not isinstance(phone_number, str):
+		phone_number = str(phone_number)
 
 	phone_number = phone_number.strip()
 	match = PHONE_NUMBER_PATTERN.match(phone_number)
@@ -244,43 +325,81 @@ def validate_url(
 	return is_valid
 
 
+def has_unsafe_url_scheme(txt: str) -> bool:
+	"""Return True if `txt` has a scheme that runs code when the URL is opened."""
+	return urlparse(txt).scheme in ("javascript", "vbscript", "data")
+
+
+def validate_iban(iban: str, throw: bool = False) -> bool:
+	from frappe import _
+
+	valid = is_valid_iban(iban)
+	if not valid and throw:
+		frappe.throw(frappe._("'{0}' is not a valid IBAN").format(frappe.bold(iban)))
+
+	return valid
+
+
+def is_valid_iban(iban: str) -> bool:
+	"""
+	Algorithm: https://en.wikipedia.org/wiki/International_Bank_Account_Number#Validating_the_IBAN
+	"""
+	if not iban:
+		return False
+
+	def encode_char(c):
+		# Position in the alphabet (A=1, B=2, ...) plus nine
+		return str(9 + ord(c) - 64)
+
+	# remove whitespaces, upper case to get the right number from ord()
+	iban = iban.replace(" ", "").upper()
+
+	# Move country code and checksum from the start to the end
+	flipped = iban[4:] + iban[:4]
+
+	# Encode characters as numbers
+	encoded = [encode_char(c) if ord(c) >= 65 and ord(c) <= 90 else c for c in flipped]
+
+	try:
+		to_check = int("".join(encoded))
+	except ValueError:
+		return False
+
+	return to_check % 97 == 1
+
+
 def random_string(length: int) -> str:
 	"""generate a random string"""
+	import secrets
 	import string
-	from random import choice
 
-	return "".join(choice(string.ascii_letters + string.digits) for i in range(length))
+	alphabet = string.ascii_letters + string.digits
+	return "".join(secrets.choice(alphabet) for i in range(length))
 
 
+@deprecated
 def has_gravatar(email: str) -> str:
-	"""Returns gravatar url if user has set an avatar at gravatar.com"""
-	import requests
-
-	if frappe.flags.in_import or frappe.flags.in_install or frappe.flags.in_test:
-		# no gravatar if via upload
-		# since querying gravatar for every item will be slow
-		return ""
-
-	gravatar_url = get_gravatar_url(email, "404")
-	try:
-		res = requests.get(gravatar_url, timeout=5)
-		if res.status_code == 200:
-			return gravatar_url
-		else:
-			return ""
-	except requests.exceptions.RequestException:
-		return ""
+	"""Deprecated: Gravatar integration has been removed. Always returns empty string."""
+	return ""
 
 
-def get_gravatar_url(email: str, default: Literal["mm", "404"] = "mm") -> str:
-	hexdigest = hashlib.md5(frappe.as_unicode(email).encode("utf-8"), usedforsecurity=False).hexdigest()
-	return f"https://secure.gravatar.com/avatar/{hexdigest}?d={default}&s=200"
+@deprecated
+def get_gravatar_url(email: str, default: str = "mm") -> str:
+	"""Deprecated: Gravatar integration has been removed. Always returns empty string."""
+	return ""
 
 
+@deprecated
 def get_gravatar(email: str) -> str:
+	"""Return an identicon image (base64) for the given email."""
+	return get_identicon(email)
+
+
+def get_identicon(email: str) -> str:
+	"""Return an identicon image (base64) for the given email."""
 	from frappe.utils.identicon import Identicon
 
-	return has_gravatar(email) or Identicon(email).base64()
+	return Identicon(email).base64()
 
 
 def get_traceback(with_context=False) -> str:
@@ -293,6 +412,9 @@ def get_traceback(with_context=False) -> str:
 
 	if not any([exc_type, exc_value, exc_tb]):
 		return ""
+
+	if with_context and not frappe.conf.developer_mode:
+		with_context = False
 
 	if with_context:
 		trace_list = iter_exc_lines(fmt=_get_traceback_sanitizer())
@@ -307,39 +429,90 @@ def get_traceback(with_context=False) -> str:
 
 @functools.lru_cache(maxsize=1)
 def _get_traceback_sanitizer():
+	import re
+	from urllib.parse import unquote_plus
+
 	from traceback_with_variables import Format
 
 	blocklist = [
 		"password",
 		"passwd",
+		"pwd",
 		"secret",
 		"token",
 		"key",
-		"pwd",
+		"authorization",
+		"cookie",
 	]
+
+	exact_blocklist = ["sid"]
 
 	placeholder = "********"
 
-	def dict_printer(v: dict) -> str:
-		from copy import deepcopy
+	name_pattern = re.compile("|".join(f"(?i:{re.escape(word)})" for word in blocklist))
+	exact_pattern = re.compile("|".join(f"(?i:^{re.escape(word)}$)" for word in exact_blocklist))
+	param_pattern = re.compile(r"(^|[?&#])([^=&?\s#]+)=([^&#\s]+)")
 
-		v = deepcopy(v)
-		for key in blocklist:
-			if key in v:
-				v[key] = placeholder
+	def is_sensitive_name(name) -> bool:
+		return isinstance(name, str) and bool(name_pattern.search(name) or exact_pattern.search(name))
 
-		return str(v)
+	def redact_param(match: re.Match[str]) -> str:
+		prefix, key, val = match.groups()
+		if is_sensitive_name(unquote_plus(key)):
+			return f"{prefix}{key}={placeholder}"
+		if "?" not in val:
+			return match.group(0)
+
+		parts = [f"{prefix}{key}="]
+		rest = val
+		while "?" in rest:
+			base, rest = rest.split("?", 1)
+			parts.append(f"{base}?")
+			if "=" not in rest:
+				break
+			nested_key, nested_val = rest.split("=", 1)
+			if "?" in nested_key:
+				continue
+			if nested_val and is_sensitive_name(unquote_plus(nested_key)):
+				parts.append(f"{nested_key}={placeholder}")
+				return "".join(parts)
+			parts.append(f"{nested_key}=")
+			rest = nested_val
+		parts.append(rest)
+		return "".join(parts)
+
+	def redact_string(value: str) -> str:
+		return param_pattern.sub(redact_param, value)
+
+	def redact_mapping(mapping: Mapping, parents: frozenset[int] = frozenset()) -> dict:
+		parents = parents | {id(mapping)}
+		redacted = {}
+		for key, value in mapping.items():
+			if is_sensitive_name(key) or id(value) in parents:
+				redacted[key] = placeholder
+			elif isinstance(value, Mapping):
+				redacted[key] = redact_mapping(value, parents)
+			elif isinstance(value, str):
+				redacted[key] = redact_string(value)
+			else:
+				redacted[key] = value
+
+		return redacted
 
 	# Adapted from https://github.com/andy-landy/traceback_with_variables/blob/master/examples/format_customized.py
 	# Reused under MIT license: https://github.com/andy-landy/traceback_with_variables/blob/master/LICENSE
 
 	return Format(
 		custom_var_printers=[
-			# redact variables
-			*[(variable_name, lambda *a, **kw: placeholder) for variable_name in blocklist],
-			# redact dictionary keys
-			(["_secret", dict, lambda *a, **kw: False], dict_printer),
-			(["_secret", frappe._dict, lambda *a, **kw: False], dict_printer),
+			(lambda name, *a, **kw: is_sensitive_name(name), lambda *a, **kw: placeholder),
+			(
+				lambda _name, type_, *a, **kw: issubclass(type_, Mapping),
+				lambda value: str(redact_mapping(value)),
+			),
+			(
+				lambda _name, type_, *a, **kw: issubclass(type_, str),
+				lambda value: repr(redact_string(value)),
+			),
 		],
 	)
 
@@ -561,7 +734,7 @@ def get_disk_usage():
 	files_path = get_files_path()
 	if not os.path.exists(files_path):
 		return 0
-	err, out = execute_in_shell(f"du -hsm {files_path}")
+	_err, out = execute_in_shell(f"du -hsm {files_path}")
 	return cint(out.split("\n")[-2].split("\t")[0])
 
 
@@ -697,7 +870,14 @@ def get_request_session(max_retries=5):
 
 
 def markdown(text, sanitize=True, linkify=True):
-	html = text if is_html(text) else frappe.utils.md_to_html(text)
+	from bs4 import BeautifulSoup
+
+	html = (
+		text
+		if is_html(text)
+		and ("<!-- markdown -->" not in text or bool(BeautifulSoup(text, "html.parser").find()))
+		else frappe.utils.md_to_html(text)
+	)
 
 	if sanitize:
 		html = html.replace("<!-- markdown -->", "")
@@ -809,7 +989,7 @@ def get_site_info():
 		"country": system_settings.country,
 		"language": system_settings.language or "english",
 		"time_zone": system_settings.time_zone,
-		"setup_complete": cint(system_settings.setup_complete),
+		"setup_complete": frappe.is_setup_complete(),
 		"scheduler_enabled": system_settings.enable_scheduler,
 		# usage
 		"emails_sent": get_emails_sent_this_month(),
@@ -905,16 +1085,15 @@ def gzip_decompress(data):
 
 def get_safe_filters(filters):
 	try:
-		filters = json.loads(filters)
-
-		if isinstance(filters, int | float):
-			filters = frappe.as_unicode(filters)
-
+		parsed = json.loads(filters)
 	except (TypeError, ValueError):
 		# filters are not passed, not json
-		pass
-
-	return filters
+		return filters
+	# numeric JSON is ambiguous: docnames like "3E002" parse as floats and
+	# would be corrupted by stringifying back, so keep the original string
+	if isinstance(parsed, int | float) and not isinstance(parsed, bool):
+		return filters
+	return parsed
 
 
 def create_batch(iterable: Iterable, size: int) -> Generator[Iterable, None, None]:
@@ -1013,13 +1192,13 @@ def get_bench_relative_path(file_path):
 	else:
 		base_path = "."
 
-	file_path = os.path.join(base_path, file_path)
+	full_path = os.path.join(base_path, file_path)
 
-	if not os.path.exists(file_path):
-		print(f"Invalid path {file_path[3:]}")
+	if not os.path.exists(full_path):
+		print(f"Invalid path {file_path}")
 		sys.exit(1)
 
-	return os.path.abspath(file_path)
+	return os.path.abspath(full_path)
 
 
 def groupby_metric(iterable: dict[str, list], key: str):
@@ -1168,3 +1347,14 @@ class CallbackManager:
 
 	def reset(self):
 		self._functions.clear()
+
+
+def get_frappe_version() -> str:
+	return getattr(frappe, "__version__", "unknown")
+
+
+def get_app_version(app_name: str) -> str:
+	try:
+		return frappe.get_attr(app_name + ".__version__")
+	except Exception:
+		return "0.0.1"

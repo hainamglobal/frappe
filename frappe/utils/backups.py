@@ -302,7 +302,7 @@ class BackupGenerator:
 	def zip_files(self):
 		# For backwards compatibility - pre v13
 		click.secho(
-			"BackupGenerator.zip_files has been deprecated in favour of" " BackupGenerator.backup_files",
+			"BackupGenerator.zip_files has been deprecated in favour of BackupGenerator.backup_files",
 			fg="yellow",
 		)
 		return self.backup_files()
@@ -523,7 +523,7 @@ download only after 24 hours."""
 
 
 @frappe.whitelist()
-def fetch_latest_backups(partial=False):
+def fetch_latest_backups(partial: bool = False):
 	"""Fetches paths of the latest backup taken in the last 30 days
 	Only for: System Managers
 
@@ -627,7 +627,7 @@ def new_backup(
 	return odb
 
 
-def delete_temp_backups(older_than=24):
+def delete_temp_backups(older_than=23):
 	"""
 	Cleans up the backup_link_path directory by deleting older files
 	"""

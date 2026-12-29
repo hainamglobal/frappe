@@ -17,12 +17,13 @@ frappe.ui.form.set_user_image = function (frm) {
 		// Handle S3 URLs
 		if (image.startsWith("s3://")) {
 			frappe.utils.get_file_link(image).then(url => {
+				if (frm.doc[image_field] !== image) return;
 				image_section.find(".sidebar-image").attr("src", url).removeClass("hide");
 				image_section.find(".sidebar-standard-image").addClass("hide");
 				title_image.css("background-image", `url("${url}")`).html("");
 				image_actions.find(".sidebar-image-change, .sidebar-image-remove").show();
 			}).catch(err => {
-				console.warn("Cannot get S3 URL for form image:", err);
+				if (frm.doc[image_field] !== image) return;
 				// Fallback to default avatar
 				var title = frm.get_title();
 				image_section.find(".sidebar-image").attr("src", null).addClass("hide");
@@ -37,7 +38,7 @@ frappe.ui.form.set_user_image = function (frm) {
 			});
 		} else {
 			image = window.cordova && image.indexOf("http") === -1 ? frappe.base_url + image : image;
-			
+
 			image_section.find(".sidebar-image").attr("src", image).removeClass("hide");
 			image_section.find(".sidebar-standard-image").addClass("hide");
 			title_image.css("background-image", `url("${image}")`).html("");

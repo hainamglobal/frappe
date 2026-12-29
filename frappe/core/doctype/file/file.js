@@ -36,7 +36,7 @@ frappe.ui.form.on("File", {
 		frm.trigger("preview_file");
 
 		let is_raster_image = /\.(gif|jpg|jpeg|tiff|png)$/i.test(frm.doc.file_url);
-		let is_optimizable = !frm.doc.is_folder && is_raster_image && frm.doc.file_size > 0;
+		let is_optimizable = !frm.doc.is_folder && is_raster_image && frm.doc.file_size > 0 && !frm.doc.file_url?.startsWith("s3://");
 
 		// Optimize image
 		is_optimizable && frm.add_custom_button(__("Optimize"), () => frm.trigger("optimize"));
@@ -90,7 +90,7 @@ frappe.ui.form.on("File", {
 		if (frm.doc.file_name) {
 			file_url = file_url.replace(/#/g, "%23");
 		}
-		
+
 		// Xử lý download file S3
 		if (frm.doc.file_url && frm.doc.file_url.startsWith("s3://")) {
 			// Gọi API download thay vì mở URL trực tiếp
@@ -122,6 +122,7 @@ frappe.ui.form.on("File", {
 
 
 async function getRealFileUrl(file_doc) {
+	if (!file_doc.file_url) return "";
 	if (file_doc.file_url.startsWith("s3://")) {
 		// Lấy presigned URL từ backend - pass S3 URL instead of doc name
 		const res = await frappe.call({
@@ -131,7 +132,6 @@ async function getRealFileUrl(file_doc) {
 				expiration: 600,
 			},
 		});
-		console.log("S3 URL:", res);
 		return res.message || "";
 	} else if (!frappe.utils.is_url(file_doc.file_url)) {
 		return window.location.origin + file_doc.file_url;

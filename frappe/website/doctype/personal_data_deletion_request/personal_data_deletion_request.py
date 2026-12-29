@@ -6,6 +6,7 @@ import re
 
 import frappe
 from frappe import _
+from frappe.core.doctype.user.user import rewrite_owner_fields
 from frappe.core.utils import find
 from frappe.model.document import Document
 from frappe.utils import get_datetime, get_fullname, time_diff_in_hours
@@ -237,9 +238,10 @@ class PersonalDataDeletionRequest(Document):
 		filter_by_meta = meta.get_field(filter_by)
 
 		if filter_by_meta and filter_by_meta.fieldtype != "Link":
-			if self.email in doc[filter_by]:
-				value = re.sub(self.full_name_regex, self.anonymization_value_map["Data"], doc[filter_by])
+			value = doc[filter_by]
+			if self.email in value:
 				value = re.sub(self.email_regex, self.anon, value)
+				value = re.sub(self.full_name_regex, self.anonymization_value_map["Data"], value)
 				self.anonymize_fields_dict[filter_by] = value
 
 		frappe.db.set_value(
@@ -285,7 +287,12 @@ class PersonalDataDeletionRequest(Document):
 			if commit:
 				frappe.db.commit()
 
-		frappe.rename_doc("User", email, anon, force=True, show_alert=False)
+		frappe.flags.in_personal_data_deletion = True
+		try:
+			frappe.rename_doc("User", email, anon, force=True, show_alert=False)
+		finally:
+			frappe.flags.in_personal_data_deletion = False
+		rewrite_owner_fields(email, anon, commit=commit)
 		self.db_set("status", "Deleted")
 
 		if commit:
@@ -343,6 +350,7 @@ class PersonalDataDeletionRequest(Document):
 
 	@frappe.whitelist()
 	def put_on_hold(self):
+		frappe.only_for("System Manager")
 		self.db_set("status", "On Hold")
 
 
@@ -377,7 +385,7 @@ def remove_unverified_record():
 
 
 @frappe.whitelist(allow_guest=True)
-def confirm_deletion(email, name, host_name):
+def confirm_deletion(email: str, name: str, host_name: str):
 	if not verify_request():
 		return
 

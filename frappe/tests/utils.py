@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytz
 
 import frappe
-from frappe.model.base_document import BaseDocument, get_controller
+from frappe.model.document import Document, get_controller
 from frappe.utils import cint
 from frappe.utils.data import convert_utc_to_timezone, get_datetime, get_system_timezone
 
@@ -55,7 +55,7 @@ class FrappeTestCase(unittest.TestCase):
 	def assertDocumentEqual(self, expected, actual):
 		"""Compare a (partial) expected document with actual Document."""
 
-		if isinstance(expected, BaseDocument):
+		if isinstance(expected, Document):
 			expected = expected.as_dict()
 
 		for field, value in expected.items():
@@ -67,7 +67,7 @@ class FrappeTestCase(unittest.TestCase):
 			else:
 				self._compare_field(value, actual.get(field), actual, field)
 
-	def _compare_field(self, expected, actual, doc: BaseDocument, field: str):
+	def _compare_field(self, expected, actual, doc: Document, field: str):
 		msg = f"{field} should be same."
 
 		if isinstance(expected, float):
@@ -278,20 +278,27 @@ def _restore_thread_locals(flags):
 
 @contextmanager
 def change_settings(doctype, settings_dict=None, /, commit=False, **settings):
-	"""A context manager to ensure that settings are changed before running
-	function and restored after running it regardless of exceptions occured.
+	"""
+	A context manager to ensure that settings are changed before running
+	function and restored after running it regardless of exceptions occurred.
+
 	This is useful in tests where you want to make changes in a function but
 	don't retain those changes.
+
 	import and use as decorator to cover full function or using `with` statement.
 
-	example:
+	Example:
+
+	```
 	@change_settings("Print Settings", {"send_print_as_pdf": 1})
 	def test_case(self):
-	        ...
+	    pass
+
 
 	@change_settings("Print Settings", send_print_as_pdf=1)
 	def test_case(self):
-	        ...
+	    pass
+	```
 	"""
 
 	if settings_dict is None:

@@ -1,6 +1,8 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+from typing import Any
+
 import frappe
 from frappe.model import is_default_field
 from frappe.query_builder import Order
@@ -10,7 +12,7 @@ from frappe.query_builder.utils import DocType
 
 
 @frappe.whitelist()
-def get_list_settings(doctype):
+def get_list_settings(doctype: str):
 	try:
 		return frappe.get_cached_doc("List View Settings", doctype)
 	except frappe.DoesNotExistError:
@@ -18,7 +20,7 @@ def get_list_settings(doctype):
 
 
 @frappe.whitelist()
-def set_list_settings(doctype, values):
+def set_list_settings(doctype: str, values: str | dict[str, Any]):
 	try:
 		doc = frappe.get_doc("List View Settings", doctype)
 	except frappe.DoesNotExistError:
@@ -80,7 +82,7 @@ def get_group_by_count(doctype: str, current_filters: str, field: str) -> list[d
 				break
 
 		if owner_idx:
-			data = [data.pop(owner_idx)] + data[0:49]
+			data = [data.pop(owner_idx), *data[0:49]]
 		else:
 			data = data[0:50]
 	else:

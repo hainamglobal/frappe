@@ -66,7 +66,6 @@ coverage.xml
 *.cover
 .hypothesis/
 .pytest_cache/
-.cypress-coverage
 
 # Translations
 *.mo
@@ -167,6 +166,7 @@ typings/
 
 # Optional npm cache directory
 .npm
+.yarn
 
 # Optional eslint cache
 .eslintcache
@@ -186,9 +186,15 @@ typings/
 # next.js build output
 .next
 
-# cypress
-cypress/screenshots
-cypress/videos
+# playwright
+test-results/
+playwright-report/
 
 # JetBrains IDEs
 .idea/
+# Helix Editor
+.helix/
+# Aider AI Chat
+.aider*
+# Playwright AI
+.playwright-mcp

@@ -14,7 +14,7 @@ def setup_s3_for_new_site():
             return
 
         site_name = frappe.local.site
-        
+
         # Kiểm tra xem site đã có cấu hình S3 chưa
         site_config = frappe.conf
         if site_config.get('s3_bucket'):
@@ -27,7 +27,7 @@ def setup_s3_for_new_site():
         if s3_config:
             # Thêm thông tin cấu hình S3 vào file site_config.json
             success = add_s3_to_site_config(site_name, s3_config)
-            
+
             if success:
                 print(f"Đã tạo và cấu hình S3 bucket '{s3_config['s3_bucket']}' cho site {site_name}")
             else:
@@ -36,7 +36,7 @@ def setup_s3_for_new_site():
             # Nếu có thông tin AWS nhưng tạo bucket thất bại, hiển thị cảnh báo
             if credentials:
                 print(f"Cảnh báo: Không thể tạo S3 bucket cho site {site_name}. Kiểm tra quyền truy cập AWS.")
-                
+
     except ImportError:
         pass
     except Exception as e:

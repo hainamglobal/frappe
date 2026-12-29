@@ -14,7 +14,9 @@ from frappe.modules import load_doctype_module
 
 
 @frappe.whitelist()
-def get_submitted_linked_docs(doctype: str, name: str, ignore_doctypes_on_cancel_all=None) -> list[tuple]:
+def get_submitted_linked_docs(
+	doctype: str, name: str, ignore_doctypes_on_cancel_all: str | list[str] | None = None
+) -> list[tuple]:
 	"""Get all the nested submitted documents those are present in referencing tables (dependent tables).
 
 	:param doctype: Document type
@@ -42,7 +44,7 @@ def get_submitted_linked_docs(doctype: str, name: str, ignore_doctypes_on_cancel
 	if isinstance(ignore_doctypes_on_cancel_all, str):
 		ignore_doctypes_on_cancel_all = json.loads(ignore_doctypes_on_cancel_all)
 
-	frappe.has_permission(doctype, doc=name)
+	frappe.has_permission(doctype, doc=name, throw=True)
 	tree = SubmittableDocumentTree(doctype, name)
 	visited_documents = tree.get_all_children(ignore_doctypes_on_cancel_all)
 	docs = []
@@ -360,7 +362,7 @@ def get_referencing_documents(
 
 
 @frappe.whitelist()
-def cancel_all_linked_docs(docs, ignore_doctypes_on_cancel_all=None):
+def cancel_all_linked_docs(docs: str, ignore_doctypes_on_cancel_all: str | list[str] | None = None):
 	"""
 	Cancel all linked doctype, optionally ignore doctypes specified in a list.
 
@@ -480,8 +482,14 @@ def get_linked_docs(doctype: str, name: str, linkinfo: dict | None = None) -> di
 				)
 
 		elif child_doctype := link_context.get("child_doctype"):
+			# doctype may link through more than one child table, each with its own Link field
+			child_links = link_context.get("child_links") or [
+				{"child_doctype": child_doctype, "fieldname": link_context["fieldname"]}
+			]
 			or_filters = [
-				[child_doctype, link_fieldnames, "=", name] for link_fieldnames in link_context["fieldname"]
+				[child_link["child_doctype"], fieldname, "=", name]
+				for child_link in child_links
+				for fieldname in child_link["fieldname"]
 			]
 
 			# dynamic link_context
@@ -522,14 +530,14 @@ def get_linked_docs(doctype: str, name: str, linkinfo: dict | None = None) -> di
 
 
 @frappe.whitelist()
-def get(doctype, docname):
-	frappe.has_permission(doctype, doc=docname)
+def get(doctype: str, docname: str):
+	frappe.has_permission(doctype, doc=docname, throw=True)
 	linked_doctypes = get_linked_doctypes(doctype=doctype)
 	return get_linked_docs(doctype=doctype, name=docname, linkinfo=linked_doctypes)
 
 
 @frappe.whitelist()
-def get_linked_doctypes(doctype, without_ignore_user_permissions_enabled=False):
+def get_linked_doctypes(doctype: str, without_ignore_user_permissions_enabled: int | bool = False):
 	"""add list of doctypes this doctype is 'linked' with.
 
 	Example, for Customer:
@@ -593,8 +601,11 @@ def get_linked_fields(doctype, without_ignore_user_permissions_enabled=False):
 		filters.append(["ignore_user_permissions", "!=", 1])
 
 	# find links of parents
-	links = frappe.get_all("DocField", fields=["parent", "fieldname"], filters=filters, as_list=1)
-	links += frappe.get_all("Custom Field", fields=["dt as parent", "fieldname"], filters=filters, as_list=1)
+	links = list(frappe.get_all("DocField", fields=["parent", "fieldname"], filters=filters, as_list=1))
+	links += [
+		(row.parent, row.fieldname)
+		for row in get_custom_fields_of_existing_doctypes(filters, fields=["dt as parent", "fieldname"])
+	]
 
 	ret = {}
 
@@ -621,15 +632,33 @@ def get_linked_fields(doctype, without_ignore_user_permissions_enabled=False):
 	for parent, options in frappe.get_all(
 		"DocField", fields=["parent", "options"], filters=child_filters, as_list=1
 	):
-		ret[parent] = {"child_doctype": options, "fieldname": links_dict[options]}
-		if options in ret:
-			del ret[options]
+		child_link = {"child_doctype": options, "fieldname": links_dict[options]}
+		if parent in ret and "child_doctype" in ret[parent]:
+			# parent links to doctype through more than one child table
+			if "child_links" not in ret[parent]:
+				ret[parent]["child_links"] = [dict(ret[parent])]
+			ret[parent]["child_links"].append(child_link)
+		else:
+			ret[parent] = child_link
+		ret.pop(options, None)
 
 	virtual_doctypes = frappe.get_all("DocType", {"is_virtual": 1}, pluck="name")
 	for dt in virtual_doctypes:
 		ret.pop(dt, None)
 
 	return ret
+
+
+def get_custom_fields_of_existing_doctypes(filters, fields) -> list[dict]:
+	# an uninstalled app's doctypes are dropped, but customizations on them are kept
+	rows = frappe.get_all("Custom Field", filters=filters, fields=fields)
+	if not rows:
+		return rows
+
+	existing = set(
+		frappe.get_all("DocType", filters={"name": ("in", {row.parent for row in rows})}, pluck="name")
+	)
+	return [row for row in rows if row.parent in existing]
 
 
 def get_dynamic_linked_fields(doctype, without_ignore_user_permissions_enabled=False):

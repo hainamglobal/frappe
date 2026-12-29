@@ -17,10 +17,12 @@ from frappe.core.doctype.doctype.doctype import (
 	InvalidFieldNameError,
 	UniqueFieldnameError,
 	WrongOptionsDoctypeLinkError,
+	validate_fields,
 	validate_links_table_fieldnames,
 )
 from frappe.core.doctype.rq_job.test_rq_job import wait_for_completion
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+from frappe.database.schema import get_definition
 from frappe.desk.form.load import getdoc
 from frappe.model.delete_doc import delete_controllers
 from frappe.model.sync import remove_orphan_doctypes
@@ -46,6 +48,18 @@ class TestDocType(FrappeTestCase):
 
 			doc = new_doctype(name).insert()
 			doc.delete()
+
+	def test_controller_files_need_developer_mode(self):
+		with patch.dict(frappe.conf, {"developer_mode": 0}):
+			self.assertRaises(
+				frappe.PermissionError, frappe.get_doc("DocType", "ToDo").make_controller_template
+			)
+
+	def test_controller_files_need_a_valid_name(self):
+		doctype = frappe.get_doc("DocType", "ToDo")
+		doctype.name = "ToDo\nvalue = 1"
+		with patch.dict(frappe.conf, {"developer_mode": 1}):
+			self.assertRaises(frappe.NameError, doctype.make_controller_template)
 
 	def test_making_sequence_on_change(self):
 		frappe.delete_doc_if_exists("DocType", self._testMethodName)
@@ -639,6 +653,89 @@ class TestDocType(FrappeTestCase):
 
 		self.assertEqual(test_json.test_json_field["hello"], "world")
 
+	def test_link_filters_must_be_valid_json(self):
+		doctype = new_doctype(
+			fields=[
+				{
+					"label": "User",
+					"fieldname": "user",
+					"fieldtype": "Link",
+					"options": "User",
+					"link_filters": "not valid json",
+				}
+			]
+		)
+
+		self.assertRaises(frappe.ValidationError, doctype.insert)
+
+	def test_link_filters_must_be_list_of_filters(self):
+		doctype = new_doctype(
+			fields=[
+				{
+					"label": "User",
+					"fieldname": "user",
+					"fieldtype": "Link",
+					"options": "User",
+					"link_filters": '{"name": "Administrator"}',
+				}
+			]
+		)
+
+		self.assertRaises(frappe.ValidationError, doctype.insert)
+
+	def test_attachment_gallery_filters_must_target_file(self):
+		doctype = new_doctype(
+			fields=[
+				{
+					"label": "Attachments",
+					"fieldname": "attachments",
+					"fieldtype": "Attachment Gallery",
+					"link_filters": '[["User", "name", "=", "Administrator"]]',
+				}
+			]
+		)
+
+		self.assertRaises(frappe.ValidationError, doctype.insert)
+
+	def test_missing_link_filters_field_is_allowed(self):
+		doctype = new_doctype()
+		doctype.fields[0].__dict__.pop("link_filters", None)
+
+		validate_fields(doctype)
+
+	def test_custom_field_validates_link_filters(self):
+		custom_field = frappe.get_doc(
+			{
+				"doctype": "Custom Field",
+				"dt": "ToDo",
+				"fieldname": "invalid_link_filters",
+				"label": "Invalid Link Filters",
+				"fieldtype": "Link",
+				"options": "User",
+				"link_filters": '[["User", "name", "="]]',
+			}
+		)
+
+		self.assertRaises(frappe.ValidationError, custom_field.insert)
+		frappe.db.rollback()
+		frappe.clear_cache(doctype="ToDo")
+
+	def test_property_setter_validates_link_filters(self):
+		self.assertRaises(
+			frappe.ValidationError,
+			frappe.make_property_setter,
+			{
+				"doctype": "ToDo",
+				"fieldname": "allocated_to",
+				"property": "link_filters",
+				"value": '["not a filter row"]',
+				"property_type": "JSON",
+			},
+		)
+		frappe.db.rollback()
+		frappe.clear_cache(doctype="ToDo")
+
+	@patch.dict(frappe.conf, {"developer_mode": 0})
 	def test_no_delete_doc(self):
 		self.assertRaises(frappe.ValidationError, frappe.delete_doc, "DocType", "Address")
 
@@ -682,6 +779,76 @@ class TestDocType(FrappeTestCase):
 
 		doctype.delete()
 		frappe.db.commit()
+
+	@unittest.skipUnless(
+		os.access(frappe.get_app_path("frappe"), os.W_OK), "Only run if frappe app paths is writable"
+	)
+	def test_export_types_removes_boilerplate_pass(self):
+		import ast
+		import shutil
+
+		from frappe.modules import get_doc_path, make_boilerplate
+		from frappe.types.exporter import TypeExporter
+
+		for flags in ({}, {"is_virtual": 1}):
+			with self.subTest(**flags):
+				# Same steps as DocType.on_update, without a DB write
+				doctype = new_doctype(custom=0, **flags)
+				folder = get_doc_path(doctype.module, "DocType", doctype.name)
+				os.makedirs(folder)
+				self.addCleanup(shutil.rmtree, folder)
+
+				make_boilerplate("controller._py", doctype)
+				exporter = TypeExporter(doctype)
+				exporter.export_types()
+				code = exporter.controller_path.read_text()
+
+				class_def = next(node for node in ast.parse(code).body if isinstance(node, ast.ClassDef))
+				self.assertIn("# end: auto-generated types", code)
+				self.assertFalse([node for node in class_def.body if isinstance(node, ast.Pass)])
+
+				methods = [node.name for node in class_def.body if isinstance(node, ast.FunctionDef)]
+				if flags.get("is_virtual"):
+					# Virtual boilerplate methods stay below the types block
+					self.assertIn("db_insert", methods)
+					self.assertIn("get_list", methods)
+				else:
+					self.assertFalse(methods)
+					self.assertTrue(code.endswith("# end: auto-generated types\n"))
+
+	def test_export_types_lone_pass_cases(self):
+		import tempfile
+		from pathlib import Path
+
+		from frappe.types.exporter import TypeExporter
+
+		types_block = "\t# begin: auto-generated types\n\tx: int\n\t# end: auto-generated types"
+		header = "from frappe.model.document import Document\n\n\nclass LonePass(Document):\n"
+		cases = {
+			"only pass": ("\tpass\n", "\n"),
+			"pass with spaces": ("    pass  \n", "\n"),
+			"field named password": ("\tpassword = None\n", "\n\tpassword = None\n"),
+			"pass then method": (
+				"\tpass\n\n\tdef x(self):\n\t\treturn 1\n",
+				"\n\tpass\n\n\tdef x(self):\n\t\treturn 1\n",
+			),
+		}
+
+		# Skip __init__, it imports the controller of a real DocType
+		exporter = TypeExporter.__new__(TypeExporter)
+		exporter.doctype = "Lone Pass"
+		with tempfile.TemporaryDirectory() as tmp:
+			exporter.controller_path = Path(tmp) / "lone_pass.py"
+			for case, (body, expected_after_block) in cases.items():
+				with self.subTest(case):
+					exporter.controller_path.write_text(header + body)
+					exporter._replace_or_add_code(types_block)
+					expected = header + types_block + expected_after_block
+					self.assertEqual(exporter.controller_path.read_text(), expected)
+
+					# Re-export must not change the file
+					exporter._replace_or_add_code(types_block)
+					self.assertEqual(exporter.controller_path.read_text(), expected)
 
 	@unittest.skipUnless(
 		os.access(frappe.get_app_path("frappe"), os.W_OK), "Only run if frappe app paths is writable"
@@ -811,6 +978,39 @@ class TestDocType(FrappeTestCase):
 
 		self.assertEqual(get_format(compressed_dt), "COMPRESSED")
 		self.assertEqual(get_format(dynamic_dt), "DYNAMIC")
+
+	def test_decimal_field_configuration(self):
+		doctype = new_doctype(
+			"Test Decimal Config",
+			fields=[
+				{
+					"fieldname": "decimal_field",
+					"fieldtype": "Currency",
+					"length": 30,
+					"precision": 3,
+				}
+			],
+		).insert(ignore_if_duplicate=True)
+		decimal_field_type = frappe.db.get_column_type(doctype.name, "decimal_field")
+		self.assertIn("(30,3)", decimal_field_type.lower())
+
+	def test_decimal_precision_without_length_keeps_default_scale(self):
+		for precision in (0, "0", 2):
+			self.assertEqual(get_definition("Currency", precision=precision), get_definition("Currency"))
+
+	def test_decimal_field_precision_exceeds_length(self):
+		doctype = new_doctype(
+			"Test Decimal Config 2",
+			fields=[
+				{
+					"fieldname": "decimal_field",
+					"fieldtype": "Currency",
+					"length": 10,
+					"precision": 11,
+				}
+			],
+		)
+		self.assertRaises(frappe.ValidationError, doctype.insert)
 
 
 def new_doctype(

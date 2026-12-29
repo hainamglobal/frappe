@@ -53,13 +53,18 @@ class ModuleOnboarding(Document):
 		is_complete = [bool(step.is_complete or step.is_skipped) for step in steps]
 		if all(is_complete):
 			self.is_complete = True
-			self.save(ignore_permissions=True)
+			frappe.enqueue(self.mark_as_completed, enqueue_after_commit=True)
 			return True
 
 		return False
 
+	def mark_as_completed(self):
+		self.is_complete = True
+		self.save(ignore_permissions=True)
+
 	@frappe.whitelist()
 	def reset_progress(self):
+		frappe.has_permission(self.doctype, "write", self.name, throw=True)
 		self.db_set("is_complete", 0)
 
 		for step in self.get_steps():

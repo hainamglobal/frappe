@@ -6,7 +6,14 @@ import copy
 import datetime
 import json
 import re
+import threading
 from collections import Counter
+from functools import lru_cache
+
+import sqlparse
+import sqlparse.engine.grouping
+from sqlparse import tokens
+from sqlparse.sql import Function, Parenthesis, Statement
 
 import frappe
 import frappe.defaults
@@ -29,7 +36,25 @@ from frappe.utils import (
 	get_timespan_date_range,
 	make_filter_tuple,
 )
-from frappe.utils.data import DateTimeLikeObject, get_datetime, getdate, sbool
+from frappe.utils.data import convert_type_for_between_filters, sbool
+
+_convert_type_for_between_filters = convert_type_for_between_filters  # bw compatibility
+
+
+@lru_cache(maxsize=128)
+def _parse_sql(field: str) -> Statement | None:
+	"""
+	Parse a given SQL statement using `sqlparse`.
+
+	Args:
+		field (str): The SQL statement string to parse.
+
+	Returns:
+		Statement | None: A `sqlparse.sql.Statement` object if parsing succeeds, otherwise `None`.
+	"""
+	if parsed := sqlparse.parse(field):
+		return parsed[0]
+
 
 LOCATE_PATTERN = re.compile(r"locate\([^,]+,\s*[`\"]?name[`\"]?\s*\)", flags=re.IGNORECASE)
 LOCATE_CAST_PATTERN = re.compile(r"locate\(([^,]+),\s*([`\"]?name[`\"]?)\s*\)", flags=re.IGNORECASE)
@@ -40,11 +65,225 @@ SUB_QUERY_PATTERN = re.compile("^.*[,();@].*", flags=re.DOTALL)
 IS_QUERY_PATTERN = re.compile(r"^(select|delete|update|drop|create)\s")
 IS_QUERY_PREDICATE_PATTERN = re.compile(r"\s*[0-9a-zA-z]*\s*( from | group by | order by | where | join )")
 FIELD_QUOTE_PATTERN = re.compile(r"[0-9a-zA-Z]+\s*'")
-FIELD_COMMA_PATTERN = re.compile(r"[0-9a-zA-Z_]+\s*,")
+FIELD_COMMA_PATTERN = re.compile(r"[0-9a-zA-Z_`]+\s*,")
 STRICT_FIELD_PATTERN = re.compile(r".*/\*.*")
 STRICT_UNION_PATTERN = re.compile(r".*\s(union).*\s")
+# MariaDB string literal: a backslash escapes any next character, and '' is an escaped quote
+SQL_STRING_LITERAL_PATTERN = re.compile(r"'(?:[^'\\]|\\.|'')*'", flags=re.DOTALL)
 ORDER_GROUP_PATTERN = re.compile(r".*[^a-z0-9-_ ,`'\"\.\(\)].*")
+# Matches a SQL function call and captures its name, e.g. `field(` -> "field".
+FUNCTION_CALL_PATTERN = re.compile(r"\b(\w+)\s*\(")
+ALLOWED_ORDER_BY_FUNCTIONS = frozenset(
+	(
+		"sum",
+		"count",
+		"avg",
+		"min",
+		"max",
+		"abs",
+		"round",
+		"floor",
+		"ceil",
+		"ceiling",
+		"mod",
+		"pow",
+		"power",
+		"sqrt",
+		"truncate",
+		"sign",
+		"exp",
+		"ln",
+		"log",
+		"log2",
+		"log10",
+		"pi",
+		"timestamp",
+		"date",
+		"year",
+		"month",
+		"day",
+		"dayofmonth",
+		"dayofweek",
+		"dayofyear",
+		"dayname",
+		"monthname",
+		"week",
+		"weekday",
+		"weekofyear",
+		"quarter",
+		"hour",
+		"minute",
+		"second",
+		"microsecond",
+		"datediff",
+		"timediff",
+		"timestampdiff",
+		"to_days",
+		"to_seconds",
+		"unix_timestamp",
+		"last_day",
+		"extract",
+		# type/null handling
+		"cast",
+		"convert",
+		"coalesce",
+		"ifnull",
+		"nullif",
+	)
+)
+
+ALLOWED_SQL_FUNCTIONS = ALLOWED_ORDER_BY_FUNCTIONS | frozenset(
+	(
+		# type / null handling
+		"isnull",
+		"least",
+		# current date / time
+		"now",
+		"curdate",
+		"curtime",
+		"current_date",
+		"current_time",
+		"current_timestamp",
+		"utc_date",
+		"utc_time",
+		"utc_timestamp",
+		# date / time manipulation
+		"from_unixtime",
+		"from_days",
+		"str_to_date",
+		"date_format",
+		"time_format",
+		"date_add",
+		"date_sub",
+		"adddate",
+		"subdate",
+		"addtime",
+		"subtime",
+		"makedate",
+		"maketime",
+		"period_add",
+		"period_diff",
+		"sec_to_time",
+		"time_to_sec",
+		"yearweek",
+		# string / search helpers
+		"upper",
+		"lower",
+		"ucase",
+		"length",
+		"locate",
+		"char_length",
+		"character_length",
+		"octet_length",
+		"trim",
+		"ltrim",
+		"rtrim",
+	)
+)
 SPECIAL_FIELD_CHARS = frozenset(("(", "`", ".", "'", '"', "*"))
+
+# Set operations that must never appear in a generated list query.
+SET_OPERATION_KEYWORDS = frozenset(("union", "intersect", "except", "minus"))
+
+
+def _query_has_subquery(node) -> bool:
+	"""Return True if any parenthesised group contains a DML keyword (i.e. a subquery)."""
+	for token in node.tokens:
+		if isinstance(token, Parenthesis) and any(t.ttype is tokens.DML for t in token.flatten()):
+			return True
+		if token.is_group and _query_has_subquery(token):
+			return True
+	return False
+
+
+def _find_disallowed_function(node) -> str | None:
+	"""Return the name of the first function call not in `ALLOWED_SQL_FUNCTIONS`, else None."""
+	for token in node.tokens:
+		if isinstance(token, Function):
+			name = token.get_name()
+			if name and name.lower() not in ALLOWED_SQL_FUNCTIONS:
+				return name
+		if token.is_group:
+			if disallowed := _find_disallowed_function(token):
+				return disallowed
+	return None
+
+
+_PARSE_FULL_QUERY_LOCK = threading.Lock()
+
+
+def _parse_full_query(query: str):
+	# Lift sqlparse's 10k-token DoS cap for our own generated query (a large but legitimate
+	# `IN (...)` list can exceed it). Lock keeps the save-restore of the global atomic across
+	# threads, else a concurrent parse can capture None as "original" and leave the cap off.
+	with _PARSE_FULL_QUERY_LOCK:
+		original_limit = sqlparse.engine.grouping.MAX_GROUPING_TOKENS
+		sqlparse.engine.grouping.MAX_GROUPING_TOKENS = None
+		try:
+			return sqlparse.parse(query)
+		finally:
+			sqlparse.engine.grouping.MAX_GROUPING_TOKENS = original_limit
+
+
+@lru_cache(maxsize=1024)
+def validate_generated_query(query: str) -> None:
+	"""Parse a finally generated query and reject constructs a list query must never contain.
+
+	Checks:
+	1. Exactly one statement (no stacked/`;`-separated queries).
+	2. The statement is a plain SELECT.
+	3. No SQL comments (also defeats keyword obfuscation like `un/**/ion`).
+	4. No set operations (UNION / INTERSECT / EXCEPT / MINUS).
+	5. No `SELECT ... INTO` (blocks OUTFILE/DUMPFILE file writes).
+	6. No secondary DML/DDL statements.
+	7. No subqueries.
+	8. Only functions in `ALLOWED_SQL_FUNCTIONS` are used.
+	"""
+	query = SQL_STRING_LITERAL_PATTERN.sub("''", query)
+	statements = [s for s in _parse_full_query(query) if s.token_first(skip_cm=True) is not None]
+
+	# stacked queries
+	if len(statements) != 1:
+		_raise_illegal_query()
+
+	statement = statements[0]
+
+	# only plain SELECT allowed
+	if statement.get_type() != "SELECT":
+		_raise_illegal_query()
+
+	for token in statement.flatten():
+		ttype, value = token.ttype, token.value.lower()
+
+		# comments have no place in a generated query and can hide obfuscated keywords
+		if ttype in tokens.Comment:
+			_raise_illegal_query()
+
+		if ttype in tokens.Keyword:
+			# `union`, `union all`, `intersect`, ... -> match on the leading word
+			if value.split(" ", 1)[0] in SET_OPERATION_KEYWORDS:
+				_raise_illegal_query()
+
+			# `select ... into outfile/dumpfile ...`
+			if value == "into":
+				_raise_illegal_query()
+
+		# secondary statements sneaking in as extra DML (insert/update/delete/replace)
+		# or DDL (drop/create/alter/truncate)
+		if (ttype is tokens.DML and value != "select") or ttype in tokens.DDL:
+			_raise_illegal_query()
+
+	if _query_has_subquery(statement):
+		frappe.throw(_("Subqueries are not allowed in this query."), frappe.DataError)
+
+	if disallowed_function := _find_disallowed_function(statement):
+		frappe.throw(
+			_("Function {0} is not allowed in this query.").format(disallowed_function), frappe.DataError
+		)
+
+
+def _raise_illegal_query():
+	frappe.throw(_("Illegal SQL Query"), frappe.DataError)
 
 
 class DatabaseQuery:
@@ -61,6 +300,7 @@ class DatabaseQuery:
 		self.ignore_ifnull = False
 		self.flags = frappe._dict()
 		self.reference_doctype = None
+		self.parent_doctype = None
 		self.permission_map = {}
 		self.shared = []
 		self._fetch_shared_documents = False
@@ -165,7 +405,7 @@ class DatabaseQuery:
 			self.user_settings = json.loads(user_settings)
 
 		if is_virtual_doctype(self.doctype):
-			from frappe.model.base_document import get_controller
+			from frappe.model.document import get_controller
 
 			controller = get_controller(self.doctype)
 			if not hasattr(controller, "get_list"):
@@ -182,6 +422,7 @@ class DatabaseQuery:
 			} | self.__dict__
 			return controller.get_list(kwargs)
 
+		self.with_comment_count = sbool(with_comment_count) and not as_list and bool(self.doctype)
 		self.columns = self.get_table_columns()
 
 		# no table & ignore_ddl, return
@@ -190,7 +431,7 @@ class DatabaseQuery:
 
 		result = self.build_and_run()
 
-		if sbool(with_comment_count) and not as_list and self.doctype:
+		if self.with_comment_count:
 			self.add_comment_count(result)
 
 		if save_user_settings:
@@ -215,7 +456,9 @@ class DatabaseQuery:
 
 		if self.distinct:
 			args.fields = "distinct " + args.fields
-			args.order_by = ""  # TODO: recheck for alternative
+			if frappe.db.db_type == "postgres":
+				# PostgreSQL requires ORDER BY expressions to appear in SELECT list when using DISTINCT
+				args.order_by = ""
 
 		# Postgres requires any field that appears in the select clause to also
 		# appear in the order by and group by clause
@@ -229,6 +472,12 @@ from {tables}
 {order_by}
 {limit}""".format(**args)
 
+		# Defense-in-depth: parse the finally generated query and reject anything a
+		# safe list query should never contain (subqueries, set operations, comments,
+		# stacked statements, etc). Skipped only for explicit `strict=False` callers.
+		if self.strict is not False:
+			self.validate_generated_query(args)
+
 		return frappe.db.sql(
 			query,
 			as_dict=not self.as_list,
@@ -238,6 +487,24 @@ from {tables}
 			run=self.run,
 		)
 
+	def validate_generated_query(self, args):
+		"""Validate the finally generated query as a last line of defense.
+
+		Reconstructs the query from user-controllable parts only (fields, joined tables,
+		user filter conditions, order/group by) and rejects it if it contains constructs
+		a plain list query should never have. Trusted permission/hook conditions are
+		excluded because they may legitimately contain subqueries.
+		"""
+		user_conditions = self._user_conditions
+		query = "select {fields} from {tables} {conditions} {group_by} {order_by}".format(
+			fields=args.fields,
+			tables=self._user_tables,
+			conditions=f"where {user_conditions}" if user_conditions else "",
+			group_by=args.group_by or "",
+			order_by=args.order_by or "",
+		)
+		validate_generated_query(query)
+
 	def prepare_args(self):
 		self.parse_args()
 		self.sanitize_fields()
@@ -245,6 +512,14 @@ from {tables}
 		self.set_optional_columns()
 		self.build_conditions()
 		self.apply_fieldlevel_read_permissions()
+		# read now: table prefixes and postgres casts below rewrite the fields
+		self.has_own_name = self.selects_own_name()
+		if self.with_comment_count and self.distinct and not self.has_own_name:
+			# a distinct row without the document's name can stand for several documents
+			self.with_comment_count = False
+		# selected after the permission check: never user-requestable, popped in add_comment_count
+		if self.with_comment_count and not self.group_by and "_comments" in self.columns:
+			self.fields.append(f"`tab{self.doctype}`.`_comments`")
 
 		args = frappe._dict()
 
@@ -256,22 +531,42 @@ from {tables}
 		# query dict
 		args.tables = self.tables[0]
 
+		self._user_tables = self.tables[0]
+
 		# left join parent, child tables
 		for child in self.tables[1:]:
 			parent_name = cast_name(f"{self.tables[0]}.name")
-			args.tables += f" {self.join} {child} on ({child}.parenttype = {frappe.db.escape(self.doctype)} and {child}.parent = {parent_name})"
+			child_join = f" {self.join} {child} on ({child}.parenttype = {frappe.db.escape(self.doctype)} and {child}.parent = {parent_name})"
+			args.tables += child_join
+			self._user_tables += child_join
 
 		# left join link tables
 		for link in self.link_tables:
-			args.tables += f" {self.join} {link.table_name} {link.table_alias} on ({link.table_alias}.`name` = {self.tables[0]}.`{link.fieldname}`)"
+			base_on = f"{link.table_alias}.`name` = {self.tables[0]}.`{link.fieldname}`"
+			self._user_tables += f" {self.join} {link.table_name} {link.table_alias} on ({base_on})"
 
-		if self.grouped_or_conditions:
-			self.conditions.append(f"({' or '.join(self.grouped_or_conditions)})")
+			on_clause = base_on
+			if link.get("join_conditions"):
+				on_clause += f" and {link.join_conditions}"
+			args.tables += f" {self.join} {link.table_name} {link.table_alias} on ({on_clause})"
 
-		args.conditions = " and ".join(self.conditions)
+		grouped_or_clause = (
+			[f"({' or '.join(self.grouped_or_conditions)})"] if self.grouped_or_conditions else []
+		)
 
-		if self.or_conditions:
-			args.conditions += (" or " if args.conditions else "") + " or ".join(self.or_conditions)
+		def _join_conditions(parts: list) -> str:
+			conditions = " and ".join(parts)
+			if self.or_conditions:
+				conditions += (" or " if conditions else "") + " or ".join(self.or_conditions)
+			return conditions
+
+		# Full conditions (used to run the query): user conditions + trusted permission
+		# conditions. Ordering is preserved: filters, permission conditions, grouped or.
+		args.conditions = _join_conditions(self.conditions + self.permission_conditions + grouped_or_clause)
+
+		# User-controllable conditions only (used to validate the generated query). Trusted
+		# permission/hook conditions are excluded so their subqueries don't trip validation.
+		self._user_conditions = _join_conditions(self.conditions + grouped_or_clause)
 
 		self.set_field_tables()
 		self.cast_name_fields()
@@ -295,19 +590,21 @@ from {tables}
 				fields.append(field)
 			elif "as" in stripped_field.split(" "):
 				col, _, new = field.split()
-				fields.append(f"`{col}` as {new}")
+				fields.append(f"{quote_field(col)} as {new}")
 			else:
-				fields.append(f"`{field}`")
+				fields.append(quote_field(field))
 
 		args.fields = ", ".join(fields)
 
 		self.set_order_by(args)
 
 		self.validate_order_by_and_group_by(args.order_by)
-		args.order_by = args.order_by and (" order by " + args.order_by) or ""
+		self.validate_fieldlevel_permissions_for_sort(args.order_by)
+		args.order_by = (args.order_by and (" order by " + args.order_by)) or ""
 
 		self.validate_order_by_and_group_by(self.group_by)
-		args.group_by = self.group_by and (" group by " + self.group_by) or ""
+		self.validate_fieldlevel_permissions_for_sort(self.group_by)
+		args.group_by = (self.group_by and (" group by " + self.group_by)) or ""
 
 		return args
 
@@ -385,8 +682,6 @@ from {tables}
 			"concat",
 			"concat_ws",
 			"if",
-			"ifnull",
-			"nullif",
 			"coalesce",
 			"connection_id",
 			"current_user",
@@ -397,7 +692,54 @@ from {tables}
 			"user",
 			"version",
 			"global",
+			"sleep",
 		]
+
+		def _find_subqueries(parsed: Statement) -> list:
+			"""
+			Recursively find all subqueries in a parsed SQL statement.
+			"""
+			subqueries = []
+
+			for token in parsed.tokens:
+				if isinstance(token, Parenthesis):
+					# Check for DML token for subquery check
+					is_subquery = False
+					for sub_token in token.tokens:
+						if sub_token.ttype is tokens.DML:
+							is_subquery = True
+							break
+					if is_subquery:
+						subqueries.append(token)
+					# Recursively check for nested subqueries
+					subqueries.extend(_find_subqueries(token))
+				elif token.is_group:
+					subqueries.extend(_find_subqueries(token))
+
+			return subqueries
+
+		def _check_sql_token(statement: Statement) -> None:
+			"""
+			Checks the output of `sqlparse.parse()` to detect blocked functions and subqueries.
+			"""
+			if _find_subqueries(statement):
+				_raise_exception()
+
+			for token in statement.tokens:
+				if isinstance(token, Function):
+					if (name := (token.get_name())) and name.lower() in blacklisted_functions:
+						_raise_exception()
+
+				if token.ttype in tokens.Keyword:
+					if any(re.search(rf"\b{kw}\b", token.value.lower()) for kw in blacklisted_keywords):
+						_raise_exception()
+
+				if token.ttype in tokens.Name and not re.match(r"^`\w.*`$", token.value.strip()):
+					if any(re.search(rf"\b{kw}\b", token.value.lower()) for kw in blacklisted_keywords):
+						_raise_exception()
+
+				if token.is_group:
+					_check_sql_token(token)
 
 		def _raise_exception():
 			frappe.throw(_("Use of sub-query or function is restricted"), frappe.DataError)
@@ -413,27 +755,17 @@ from {tables}
 			lower_field = field.lower().strip()
 
 			if SUB_QUERY_PATTERN.match(field):
-				# Check for subquery anywhere in the field, not just at the beginning
-				if "(" in lower_field:
-					location = lower_field.index("(")
-					subquery_token = lower_field[location + 1 :].lstrip().split(" ", 1)[0]
-					if any(keyword in subquery_token for keyword in blacklisted_keywords):
-						_raise_exception()
-
-				function = lower_field.split("(", 1)[0].rstrip()
-				if function in blacklisted_functions:
-					frappe.throw(
-						_("Use of function {0} in field is restricted").format(function), exc=frappe.DataError
-					)
+				# Check all tokens for subquery detection
+				_check_sql_token(_parse_sql(field))
 
 				if "@" in lower_field:
 					# prevent access to global variables
 					_raise_exception()
 
-			if FIELD_QUOTE_PATTERN.match(field):
+			if FIELD_QUOTE_PATTERN.match(lower_field):
 				_raise_exception()
 
-			if FIELD_COMMA_PATTERN.match(field):
+			if FIELD_COMMA_PATTERN.match(lower_field):
 				_raise_exception()
 
 			_is_query(field)
@@ -502,12 +834,70 @@ from {tables}
 			table_alias=f"`tab{doctype}_{self.linked_table_counter[doctype]}`",
 		)
 		self.linked_table_aliases[linked_table.table_alias.replace("`", "")] = linked_table.table_name
+
+		if not self.flags.ignore_permissions:
+			linked_table.join_conditions = self._build_linked_join_conditions(
+				doctype, linked_table.table_alias
+			)
+
 		self.link_tables.append(linked_table)
 		return linked_table
+
+	def _build_linked_join_conditions(self, doctype, table_alias):
+		"""Row-level access conditions for a linked doctype, injected into the JOIN ON clause.
+
+		Enforces if_owner constraints and user permissions that would normally restrict
+		direct list queries on the linked doctype, preventing dot-notation field bypass.
+		"""
+		conditions = []
+		role_permissions = frappe.permissions.get_role_permissions(doctype, user=self.user)
+
+		# skip user perm check if owner constraint is required
+		if requires_owner_constraint(role_permissions):
+			conditions.append(f"{table_alias}.`owner` = {frappe.db.escape(self.user, percent=False)}")
+		elif role_permissions.get("read") or role_permissions.get("select"):
+			user_permissions = frappe.permissions.get_user_permissions(self.user)
+			allowed_docs = [
+				p.get("doc")
+				for p in user_permissions.get(doctype, [])
+				if not p.get("applicable_for") or p.get("applicable_for") == self.doctype
+			]
+			if allowed_docs:
+				values = ", ".join(frappe.db.escape(d, percent=False) for d in allowed_docs)
+				conditions.append(f"{table_alias}.`name` in ({values})")
+
+		has_role_read = bool(role_permissions.get("read") or role_permissions.get("select"))
+		if conditions or not has_role_read:
+			shared = frappe.share.get_shared(doctype, self.user)
+			if shared:
+				share_values = ", ".join(frappe.db.escape(s, percent=False) for s in shared)
+				share_cond = f"{table_alias}.`name` in ({share_values})"
+				if conditions:
+					conditions = [f"({' and '.join(conditions)} or {share_cond})"]
+				else:
+					conditions.append(share_cond)
+
+		# apply permission_query_conditions for the linked doctype (hooks + server scripts),
+		# replacing the default table reference with the aliased name used in this JOIN
+		hooks = frappe.get_hooks("permission_query_conditions", {})
+		for method in hooks.get(doctype, []) + hooks.get("*", []):
+			if hook_cond := frappe.call(frappe.get_attr(method), self.user, doctype=doctype):
+				# replace only field-level references (`tabDoctype`.field or `tabDoctype`.`field`)
+				# with the alias, not bare table names inside subqueries (`from `tabDoctype``)
+				conditions.append("(" + hook_cond.replace(f"`tab{doctype}`.", f"{table_alias}.") + ")")
+
+		if script_name := get_server_script_map().get("permission_query", {}).get(doctype):
+			script = frappe.get_doc("Server Script", script_name)
+			if script_cond := script.get_permission_query_conditions(self.user):
+				conditions.append("(" + script_cond.replace(f"`tab{doctype}`.", f"{table_alias}.") + ")")
+
+		return " and ".join(conditions)
 
 	def check_read_permission(self, doctype: str, parent_doctype: str | None = None):
 		if self.flags.ignore_permissions:
 			return
+
+		self.join = "left join"
 
 		if doctype not in self.permission_map:
 			self._set_permission_map(doctype, parent_doctype)
@@ -579,6 +969,11 @@ from {tables}
 	def build_conditions(self):
 		self.conditions = []
 		self.grouped_or_conditions = []
+		# Permission/hook conditions are trusted (server-generated) and may legitimately
+		# contain subqueries (e.g. `... in (select ...)`), so they are tracked separately
+		# and exempted from the final-query validation in `validate_generated_query`.
+		self.permission_conditions = []
+		self.validate_fieldlevel_permissions_for_filters()
 		self.build_filter_conditions(self.filters, self.conditions)
 		self.build_filter_conditions(self.or_filters, self.grouped_or_conditions)
 
@@ -586,7 +981,42 @@ from {tables}
 		if not self.flags.ignore_permissions:
 			match_conditions = self.build_match_conditions()
 			if match_conditions:
-				self.conditions.append(f"({match_conditions})")
+				self.permission_conditions.append(f"({match_conditions})")
+
+	def validate_fieldlevel_permissions_for_filters(self):
+		"""Block filtering by a field the user can't read at its permlevel."""
+		if self.flags.ignore_permissions or not (self.filters or self.or_filters):
+			return
+
+		from frappe.boot import get_additional_filters_from_hooks
+
+		additional_filters_config = get_additional_filters_from_hooks()
+
+		for f in (*self.filters, *self.or_filters):
+			f = get_filter(self.doctype, f, additional_filters_config)
+			if not self.can_read_field(f.doctype, f.fieldname):
+				raise frappe.PermissionError(
+					_("Not permitted to filter by {0}").format(frappe.bold(f.fieldname))
+				)
+
+	def can_read_field(self, doctype: str, fieldname: str) -> bool:
+		# user_query filters every User link search by user_type; it is not sensitive
+		if doctype == "User" and fieldname == "user_type":
+			return True
+
+		# Only real docfields with permlevel > 0 are gated, like in order by / group by
+		meta = frappe.get_meta(doctype)
+		df = meta.get_field(fieldname)
+		if not df or not df.permlevel:
+			return True
+
+		parenttype = self.doctype if meta.istable and doctype != self.doctype else self.parent_doctype
+		return fieldname in get_permitted_fields(
+			doctype=doctype,
+			parenttype=parenttype,
+			permission_type=self.permission_map.get(doctype),
+			user=self.user,
+		)
 
 	def build_filter_conditions(self, filters, conditions: list, ignore_permissions=None):
 		"""build conditions from user filters"""
@@ -623,7 +1053,6 @@ from {tables}
 		if self.flags.ignore_permissions:
 			return
 
-		asterisk_fields = []
 		permitted_fields = set(
 			get_permitted_fields(
 				doctype=self.doctype,
@@ -634,7 +1063,10 @@ from {tables}
 		)
 		permitted_child_table_fields = {}
 
-		for i, field in enumerate(self.fields):
+		# Create a copy of the fields list and reverse it to avoid index issues when removing fields
+		fields_to_check = list(enumerate(self.fields))[::-1]
+
+		for i, field in fields_to_check:
 			# field: 'count(distinct `tabPhoto`.name) as total_count'
 			# column: 'tabPhoto.name'
 			# field: 'count(`tabPhoto`.name) as total_count'
@@ -643,69 +1075,47 @@ from {tables}
 			if not columns:
 				continue
 
+			# `_comments` is a cache column, unreadable even inside an expression with permitted fields
+			if frappe.session.user != "Administrator" and any(
+				c.rsplit(".", 1)[-1].strip("`") == "_comments" for c in columns
+			):
+				self.remove_field(i)
+				continue
+
 			column = columns[0]
+			# handle * fields
 			if column == "*" and "*" in field:
 				if not in_function("*", field):
-					asterisk_fields.append(i)
+					self.fields[i : i + 1] = permitted_fields
 				continue
 
-			# handle pseudo columns
-			if not column or column.isnumeric():
-				continue
+			if not all(
+				self.is_permitted_column(column, permitted_fields, permitted_child_table_fields)
+				for column in columns
+			):
+				self.remove_field(i)
 
-			# labels / pseudo columns or frappe internals
-			if column[0] in {"'", '"'}:
-				continue
+	def is_permitted_column(self, column, permitted_fields, permitted_child_table_fields):
+		# pseudo columns, labels and `count(*)`
+		if not column or column == "*" or column.isnumeric() or column[0] in {"'", '"'}:
+			return True
 
-			doctype = None
+		if "." in column:
+			table, column = column.split(".", 1)
+			doctype = self.linked_table_aliases.get(table, table).replace("`", "").removeprefix("tab")
 
-			if "." in column:
-				table, column = column.split(".", 1)
-				doctype = self.linked_table_aliases[table] if table in self.linked_table_aliases else table
-				doctype = doctype.replace("`", "").removeprefix("tab")
-
-			# handle child / joined table fields
-			if doctype and doctype != self.doctype:
+			if doctype != self.doctype:
 				if wrap_grave_quotes(table) not in self.query_tables:
 					raise frappe.PermissionError(doctype)
 
 				if doctype not in permitted_child_table_fields:
 					permitted_child_table_fields[doctype] = set(
-						get_permitted_fields(
-							doctype=doctype,
-							parenttype=self.doctype,
-							ignore_virtual=True,
-						)
+						get_permitted_fields(doctype=doctype, parenttype=self.doctype, ignore_virtual=True)
 					)
 
-				if column in permitted_child_table_fields[doctype] or column in OPTIONAL_FIELDS:
-					continue
+				return column in OPTIONAL_FIELDS or column in permitted_child_table_fields[doctype]
 
-				self.remove_field(i)
-				continue
-
-			if column in OPTIONAL_FIELDS or column in permitted_fields:
-				continue
-
-			# field inside function calls / * handles things like count(*)
-			elif "(" in field:
-				if "*" in field:
-					continue
-				else:
-					for column in columns:
-						if column not in permitted_fields:
-							self.remove_field(i)
-							break
-					continue
-			# remove if access not allowed
-			else:
-				self.remove_field(i)
-
-		# handle * fields
-		j = 0
-		for i in asterisk_fields:
-			self.fields[i + j : i + j + 1] = permitted_fields
-			j = j + len(permitted_fields) - 1
+		return column in OPTIONAL_FIELDS or column in permitted_fields
 
 	def prepare_filter_condition(self, f):
 		"""Returns a filter condition in the format:
@@ -718,6 +1128,14 @@ from {tables}
 
 		additional_filters_config = get_additional_filters_from_hooks()
 		f = get_filter(self.doctype, f, additional_filters_config)
+
+		# `_comments` is a cache column, never a filterable field
+		if (
+			f.fieldname == "_comments"
+			and not self.flags.ignore_permissions
+			and frappe.session.user != "Administrator"
+		):
+			raise frappe.PermissionError(f.fieldname)
 
 		tname = "`tab" + f.doctype + "`"
 		if tname not in self.tables:
@@ -791,7 +1209,11 @@ from {tables}
 
 			values = f.value or ""
 			if isinstance(values, str):
-				values = values.split(",")
+				try:
+					parsed = json.loads(values)
+					values = parsed if isinstance(parsed, list) else [parsed]
+				except ValueError:
+					values = values.split(",")
 
 			fallback = "''"
 			value = [frappe.db.escape((cstr(v) or "").strip(), percent=False) for v in values]
@@ -883,14 +1305,14 @@ from {tables}
 				fallback = "''"
 
 			elif f.fieldname == "name":
-				value = f.value
+				value = f.value if f.value is not None else ""
 				fallback = "''"
 
 			elif (
 				df
 				and (db_type := cstr(frappe.db.type_map.get(df.fieldtype, " ")[0]))
 				and db_type in ("varchar", "text", "longtext", "smalltext", "json")
-			):
+			) or f.fieldname in ("owner", "modified_by", "parent", "parentfield", "parenttype"):
 				value = cstr(f.value)
 				fallback = "''"
 
@@ -964,9 +1386,10 @@ from {tables}
 
 			# add user permission only if role has read perm
 			elif role_permissions.get("read") or role_permissions.get("select"):
-				# get user permissions
-				user_permissions = frappe.permissions.get_user_permissions(self.user)
-				self.add_user_permissions(user_permissions)
+				if frappe.flags.get("ignore_user_permissions_for_doctype") != self.doctype:
+					# get user permissions
+					user_permissions = frappe.permissions.get_user_permissions(self.user)
+					self.add_user_permissions(user_permissions)
 
 			# Only when full read access is not present fetch shared docuemnts.
 			# This is done to avoid extra query.
@@ -990,10 +1413,42 @@ from {tables}
 			if not only_if_shared and self.shared and conditions:
 				conditions = f"(({conditions}) or ({self.get_share_condition()}))"
 
+			if self.doctype_meta.istable and self.parent_doctype:
+				parent_condition = self.get_parent_row_permission_condition()
+				if parent_condition:
+					conditions += (" and " + parent_condition) if conditions else parent_condition
+
 			return conditions
 
 		else:
 			return self.match_filters
+
+	def get_parent_row_permission_condition(self) -> str:
+		"""Restrict child rows to parents the user has row-level (not just doctype-level) access to.
+
+		check_read_permission() only checks doctype-level read on parent_doctype; this folds
+		in the parent's own row-level conditions (User Permission/owner/share) as a subquery.
+		"""
+		if self.flags.ignore_permissions:
+			return ""
+
+		parent_meta = frappe.get_meta(self.parent_doctype)
+		if parent_meta.issingle:
+			return ""
+
+		parent_query = DatabaseQuery(self.parent_doctype, user=self.user)
+		# thread through reference_doctype: applicable_for-scoped User Permissions on the
+		# parent's own "name" field are matched against it (see build_match_conditions),
+		# and a bare DatabaseQuery() otherwise leaves it unset
+		parent_query.reference_doctype = self.reference_doctype
+		parent_condition = parent_query.build_match_conditions()
+		if not parent_condition:
+			return ""
+
+		return (
+			f"`tab{self.doctype}`.`parent` in "
+			f"(select `name` from `tab{self.parent_doctype}` where {parent_condition})"
+		)
 
 	def get_share_condition(self):
 		return (
@@ -1121,20 +1576,31 @@ from {tables}
 		if not parameters:
 			return
 
-		blacklisted_sql_functions = {
-			"sleep",
-		}
 		_lower = parameters.lower()
-
-		if "select" in _lower and "from" in _lower:
-			frappe.throw(_("Cannot use sub-query in order by"))
 
 		if ORDER_GROUP_PATTERN.match(_lower):
 			frappe.throw(_("Illegal SQL Query"))
 
+		subquery_indicators = {
+			r"union",
+			r"intersect",
+			r"select\b.*\bfrom",
+		}
+
+		# Replace doctype names with a hardcoded string "doc"
+		# This is to avoid false positives based on doctype name
+		sanitized = re.sub(r"`tab[^`]*`", " doc ", _lower)
+
+		# Run the subquery checks against the sanitized string
+		if any(re.search(r"\b" + pattern + r"\b", sanitized) for pattern in subquery_indicators):
+			frappe.throw(_("Cannot use sub-query here."))
+
+		blacklisted_operators = {"if", "regexp", "rlike", "like"}
+		if any(re.search(r"\b" + op + r"\b", sanitized) for op in blacklisted_operators):
+			frappe.throw(_("Illegal SQL Query"))
+
 		for field in parameters.split(","):
 			field = field.strip()
-			function = field.split("(", 1)[0].rstrip().lower()
 			full_field_name = "." in field and field.startswith("`tab")
 
 			if full_field_name:
@@ -1144,9 +1610,44 @@ from {tables}
 						tbl = tbl[4:-1]
 					frappe.throw(_("Please select atleast 1 column from {0} to sort/group").format(tbl))
 
-			# Check if the function is used anywhere in the field
-			if any(func in function for func in blacklisted_sql_functions):
-				frappe.throw(_("Cannot use {0} in order/group by").format(function))
+			for func in FUNCTION_CALL_PATTERN.findall(field.lower()):
+				if func not in ALLOWED_ORDER_BY_FUNCTIONS:
+					frappe.throw(_("Cannot use {0} in order/group by").format(field))
+
+	def validate_fieldlevel_permissions_for_sort(self, parameters: str):
+		"""Block sorting/grouping by a field the user can't read at its permlevel."""
+		if not parameters or self.flags.ignore_permissions:
+			return
+
+		from frappe.desk.reportview import extract_fieldnames
+
+		for column in extract_fieldnames(parameters):
+			if not column or column == "*" or column[0] in {"'", '"'} or column.isnumeric():
+				continue
+
+			doctype = self.doctype
+			fieldname = column
+			if "." in column:
+				table, fieldname = column.split(".", 1)
+				doctype = self.linked_table_aliases.get(table, table)
+				doctype = doctype.replace("`", "").removeprefix("tab")
+
+			# Only real docfields with permlevel > 0 are gated. Standard/meta fields,
+			# aliases and pseudo-columns (get_field returns None) and permlevel-0 fields
+			# are always readable
+			df = frappe.get_meta(doctype).get_field(fieldname)
+			if not df or not df.permlevel:
+				continue
+
+			permitted = get_permitted_fields(
+				doctype=doctype,
+				parenttype=self.parent_doctype,
+				permission_type=self.permission_map.get(doctype),
+			)
+			if fieldname not in permitted:
+				raise frappe.PermissionError(
+					_("Not permitted to sort or group by {0}").format(frappe.bold(fieldname))
+				)
 
 	def add_limit(self):
 		if self.limit_page_length:
@@ -1156,12 +1657,21 @@ from {tables}
 
 	def add_comment_count(self, result):
 		for r in result:
-			if not r.name:
+			comments = r.pop("_comments", None)
+			# the own name under any alias, like `name as id`, makes every row one document
+			if not (self.has_own_name or r.name):
 				continue
 
-			r._comment_count = 0
-			if "_comments" in r:
-				r._comment_count = len(json.loads(r._comments or "[]"))
+			# perf: Avoid parsing _comments, this is just a "UX feature"
+			r._comment_count = comments.count('"name"') if comments else 0
+
+	def selects_own_name(self) -> bool:
+		"""Distinct rows stay one per document only when they carry the document's own name."""
+		table = f"`tab{self.doctype}`"
+		own = {"*", "name", "`name`", f"{table}.*", f"{table}.`name`", f"{table}.name"}
+		return any(
+			re.split(r"\s+as\s+", f, maxsplit=1, flags=re.IGNORECASE)[0].strip() in own for f in self.fields
+		)
 
 	def update_user_settings(self):
 		# update user settings if new search
@@ -1278,7 +1788,7 @@ def get_between_date_filter(value, df=None):
 	        no change is applied.
 	"""
 
-	fieldtype = df and df.fieldtype or "Datetime"
+	fieldtype = (df and df.fieldtype) or "Datetime"
 
 	from_date = frappe.utils.nowdate()
 	to_date = frappe.utils.nowdate()
@@ -1291,8 +1801,8 @@ def get_between_date_filter(value, df=None):
 
 	# if filter value is date but fieldtype is datetime:
 	if fieldtype == "Datetime":
-		from_date = _convert_type_for_between_filters(from_date, set_time=datetime.time())
-		to_date = _convert_type_for_between_filters(to_date, set_time=datetime.time(23, 59, 59, 999999))
+		from_date = convert_type_for_between_filters(from_date, set_time=datetime.time())
+		to_date = convert_type_for_between_filters(to_date, set_time=datetime.time(23, 59, 59, 999999))
 
 	# If filter value is already datetime, do nothing.
 	if fieldtype == "Datetime":
@@ -1301,23 +1811,6 @@ def get_between_date_filter(value, df=None):
 		cond = f"'{frappe.db.format_date(from_date)}' AND '{frappe.db.format_date(to_date)}'"
 
 	return cond
-
-
-def _convert_type_for_between_filters(
-	value: DateTimeLikeObject, set_time: datetime.time
-) -> datetime.datetime:
-	if isinstance(value, str):
-		if " " in value.strip():
-			value = get_datetime(value)
-		else:
-			value = getdate(value)
-
-	if isinstance(value, datetime.datetime):
-		return value
-	elif isinstance(value, datetime.date):
-		return datetime.datetime.combine(value, set_time)
-
-	return value
 
 
 def get_additional_filter_field(additional_filters_config, f, value):
@@ -1370,6 +1863,12 @@ def requires_owner_constraint(role_permissions):
 	# not checking if either select or read if present in if_owner_perms
 	# because either of those is required to perform a query
 	return True
+
+
+def quote_field(field: str) -> str:
+	if "`" in field:
+		frappe.throw(_("Use of sub-query or function is restricted"), frappe.DataError)
+	return f"`{field}`"
 
 
 def wrap_grave_quotes(table: str) -> str:
