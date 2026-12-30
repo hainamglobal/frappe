@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint
 import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
 import os
 import uuid
 from datetime import datetime
@@ -10,47 +12,94 @@ import unicodedata
 import re
 
 
-def write_file_to_s3(file_doc):
+_MAX_S3_UPLOAD_SIZE = 200 * 1024 * 1024  # 200MB
+_S3_TRANSFER_CONFIG = TransferConfig(
+    multipart_threshold=16 * 1024 * 1024,  # 16MB
+    multipart_chunksize=8 * 1024 * 1024,   # 8MB
+    max_concurrency=4,
+    use_threads=True,
+)
+
+
+def _upload_bytes_to_s3(content, filename, content_type, s3_config):
+    """Upload raw bytes to S3 using parallel TransferConfig with automatic abort on error."""
+    if isinstance(content, str):
+        content = content.encode("utf-8")
+    if not content:
+        frappe.throw(f"Nội dung tệp {filename} rỗng — không thể tải lên.")
+
+    file_size = len(content)
+    if file_size > _MAX_S3_UPLOAD_SIZE:
+        frappe.throw("Tệp tải lên vượt quá giới hạn 200MB. Vui lòng chọn tệp nhỏ hơn.")
+
+    s3_client = get_s3_client(s3_config)
+    s3_key = generate_s3_key(filename)
+    original_name = normalize_filename(filename)
+
+    try:
+        s3_client.upload_fileobj(
+            BytesIO(content),
+            s3_config["s3_bucket"],
+            s3_key,
+            ExtraArgs={
+                "ContentType": content_type or "application/octet-stream",
+                "Metadata": {
+                    "original_filename": original_name,
+                    "uploaded_by": frappe.session.user,
+                },
+            },
+            Config=_S3_TRANSFER_CONFIG,
+        )
+    except Exception as e:
+        frappe.logger().exception("S3 upload failed for %s", filename)
+        frappe.throw(f"Tải lên thất bại cho {filename}: {str(e)}")
+
+    return f"s3://{s3_config['s3_bucket']}/{s3_key}"
+
+
+def write_file_to_s3(file_doc_or_fname, content=None, content_type=None, is_private=1):
     """
     Trình xử lý tệp lưu trữ lên S3 cho Frappe, thay thế cơ chế ghi tệp mặc định.
-    Giới hạn kích thước tệp tối đa là 200MB.
+    Hỗ trợ cả 2 chữ ký hook:
+    - File.save_file_content(): write_file_to_s3(file_doc)
+    - file_manager.save_file(): write_file_to_s3(fname, content, content_type=..., is_private=...)
     """
     s3_config = get_s3_config()
+
+    # Signature from frappe.utils.file_manager.save_file()
+    if isinstance(file_doc_or_fname, str):
+        fname = file_doc_or_fname
+        if not s3_config:
+            from frappe.utils.file_manager import save_file_on_filesystem
+
+            return save_file_on_filesystem(
+                fname, content, content_type=content_type, is_private=is_private
+            )
+        file_url = _upload_bytes_to_s3(content, fname, content_type, s3_config)
+        return {"file_name": fname, "file_url": file_url}
+
+    # Signature from File.save_file_content()
+    file_doc = file_doc_or_fname
     if not s3_config:
-        # Fallback: Nếu S3 fail → lưu local
         return file_doc.save_file_on_filesystem()
 
     try:
         file_doc.check_content()
-        # Kết nối S3 client
-        s3_client = boto3.client(
-            's3',
-            aws_access_key_id=s3_config['aws_access_key_id'],
-            aws_secret_access_key=s3_config['aws_secret_access_key'],
-            endpoint_url=s3_config.get('aws_s3_endpoint_url'),
-            region_name=s3_config.get('aws_default_region', 'ap-southeast-1')
+        file_doc.file_url = _upload_bytes_to_s3(
+            file_doc._content,
+            file_doc.file_name,
+            file_doc.content_type,
+            s3_config,
         )
+        file_doc.is_private = 1
 
-        # Kiểm tra kích thước file
-        file_size = len(file_doc._content)
-        max_size = 200 * 1024 * 1024  # 200MB
-
-        if file_size > max_size:
-            frappe.throw("Tệp tải lên vượt quá giới hạn 200MB. Vui lòng chọn tệp nhỏ hơn.")
-
-        # Tạo S3 key
-        s3_key = generate_s3_key(file_doc.file_name)
-
-        # Ngưỡng dùng multipart upload (tùy chọn, mặc định 50MB)
-        chunk_threshold = 50 * 1024 * 1024  # 50MB
-
-        if file_size > chunk_threshold:
-            # Tải lên nhiều phần nếu tệp lớn hơn 50MB
-            return upload_large_file_to_s3(file_doc, s3_client, s3_config, s3_key)
-        else:
-            # Tải lên trực tiếp
-            return upload_small_file_to_s3(file_doc, s3_client, s3_config, s3_key)
-
+        return {
+            "file_name": file_doc.file_name,
+            "file_url": file_doc.file_url,
+            "attached_to_doctype": file_doc.attached_to_doctype,
+            "attached_to_name": file_doc.attached_to_name,
+            "attached_to_field": file_doc.attached_to_field,
+        }
     except Exception:
         frappe.logger().exception("S3 upload failed")
         raise
@@ -238,12 +287,18 @@ def get_site_s3_location(s3_url):
 
 
 def get_s3_client(config):
+    cfg_kwargs = {"retries": {"max_attempts": 3, "mode": "standard"}}
+    if config.get("aws_s3_endpoint_url"):
+        cfg_kwargs["s3"] = {"addressing_style": "path"}
+    if config.get("aws_signature_version"):
+        cfg_kwargs["signature_version"] = config["aws_signature_version"]
     return boto3.client(
         "s3",
         aws_access_key_id=config["aws_access_key_id"],
         aws_secret_access_key=config["aws_secret_access_key"],
         endpoint_url=config.get("aws_s3_endpoint_url"),
         region_name=config.get("aws_default_region", "ap-southeast-1"),
+        config=Config(**cfg_kwargs),
     )
 
 
@@ -289,7 +344,8 @@ def get_s3_config():
         'aws_access_key_id': conf.get('aws_access_key_id'),
         'aws_secret_access_key': conf.get('aws_secret_access_key'),
         'aws_s3_endpoint_url': conf.get('aws_s3_endpoint_url'),
-        'aws_default_region': conf.get('aws_default_region', 'ap-southeast-1')
+        'aws_default_region': conf.get('aws_default_region', 'ap-southeast-1'),
+        'aws_signature_version': conf.get('aws_signature_version'),
     }
 
 
