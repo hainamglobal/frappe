@@ -84,45 +84,28 @@ def get_extension(
 
 
 def get_local_image(file_url: str) -> tuple["ImageFile", str, str]:
-	from io import BytesIO
 	from PIL import Image
 
-	content = None
-	if file_url.startswith("s3://"):
-		from frappe.utils.s3_file_handler import get_s3_client, get_site_s3_location
-
-		bucket, key, config = get_site_s3_location(file_url)
-		try:
-			body = get_s3_client(config).get_object(Bucket=bucket, Key=key)["Body"]
-			try:
-				content = body.read()
-			finally:
-				body.close()
-			image = Image.open(BytesIO(content))
-			image.load()
-		except Exception:
-			frappe.logger().exception("Failed to read image from S3: %s", file_url)
-			frappe.throw(_("Unable to read file format for {0}").format(file_url))
+	if file_url.startswith("/private"):
+		file_url_path = (file_url.lstrip("/"),)
 	else:
-		if file_url.startswith("/private"):
-			file_url_path = (file_url.lstrip("/"),)
-		else:
-			file_url_path = ("public", file_url.lstrip("/"))
+		file_url_path = ("public", file_url.lstrip("/"))
 
-		file_path = frappe.get_site_path(*file_url_path)
+	file_path = frappe.get_site_path(*file_url_path)
 
-		try:
-			image = Image.open(file_path)
-		except OSError:
-			frappe.throw(_("Unable to read file format for {0}").format(file_url))
+	try:
+		image = Image.open(file_path)
+	except OSError:
+		frappe.throw(_("Unable to read file format for {0}").format(file_url))
+
+	content = None
 
 	try:
 		filename, extn = file_url.rsplit(".", 1)
 	except ValueError:
 		# no extn
-		if content is None:
-			with open(file_path, "rb") as f:
-				content = f.read()
+		with open(file_path) as f:
+			content = f.read()
 
 		filename = file_url
 		extn = None
