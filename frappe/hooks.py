@@ -71,6 +71,8 @@ website_redirects = [
 base_template = "templates/base.html"
 
 write_file_keys = ["file_url", "file_name"]
+write_file = "frappe.utils.s3_file_handler.write_file_to_s3"
+delete_file_data_content = "frappe.utils.s3_file_handler.delete_file_from_s3"
 
 notification_config = "frappe.core.notifications.get_notification_config"
 
